@@ -12,6 +12,7 @@ public:
     static godot::Array analyze_lap(SimTelemetryManager* sim, const godot::Dictionary& lap, const godot::Dictionary& reference_lap = godot::Dictionary());
 
 private:
+    static void populate_common_metrics(SimTelemetryManager* sim, const godot::Dictionary& lap, godot::Dictionary& err, int start_idx, int end_idx);
     static godot::Array check_coasting(SimTelemetryManager* sim, const godot::Dictionary& lap, const godot::Dictionary& reference_lap);
     static godot::Array check_abs_abuse(SimTelemetryManager* sim, const godot::Dictionary& lap);
     static godot::Array check_trail_braking(SimTelemetryManager* sim, const godot::Dictionary& lap);

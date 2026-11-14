@@ -1,6 +1,7 @@
 #include "driving_analyzer.h"
 #include "sim_telemetry_manager.h"
 #include <algorithm>
+#include <cmath>
 #include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
 
@@ -118,6 +119,83 @@ godot::Array DrivingAnalyzer::analyze_lap(SimTelemetryManager* sim, const godot:
     return ret;
 }
 
+void DrivingAnalyzer::populate_common_metrics(SimTelemetryManager* sim, const godot::Dictionary& lap, godot::Dictionary& err, int start_idx, int end_idx) {
+    String pos_ch = sim->get_channel_name("normalized_car_position");
+    if (!lap.has(pos_ch)) return;
+    PackedFloat32Array pos_data = lap[pos_ch];
+    int n = pos_data.size();
+    if (n <= 0) return;
+
+    start_idx = std::clamp(start_idx, 0, n - 1);
+    end_idx = std::clamp(end_idx, start_idx, n - 1);
+    bool is_point = (float)err["end_pos"] < 0.0f;
+
+    if (!err.has("duration_ms")) {
+        if (is_point) {
+            err["duration_ms"] = 0;
+        } else {
+            String time_ch = sim->get_channel_name("i_current_time");
+            if (lap.has(time_ch)) {
+                PackedInt32Array time_data = lap[time_ch];
+                if (time_data.size() == n) {
+                    int dur = time_data[end_idx] - time_data[start_idx];
+                    if (dur >= 0) err["duration_ms"] = dur;
+                }
+            }
+        }
+    }
+
+    godot::Dictionary static_data = sim->get_loaded_session_static_data();
+    float track_length = static_data.has("track_length") ? (float)static_data["track_length"] : 0.0f;
+    if (!is_point && track_length > 0.0f) {
+        float d_norm = (float)err["end_pos"] - (float)err["start_pos"];
+        if (d_norm < -0.5f) d_norm += 1.0f;
+        else if (d_norm < 0.0f) d_norm = 0.0f;
+        err["distance_m"] = d_norm * track_length;
+    }
+
+    String speed_ch = sim->get_channel_name("speed");
+    if (lap.has(speed_ch)) {
+        PackedFloat32Array speed_data = lap[speed_ch];
+        if (speed_data.size() == n) {
+            const float* s_ptr = speed_data.ptr();
+            float min_s = s_ptr[start_idx];
+            for (int k = start_idx + 1; k <= end_idx; ++k) {
+                if (s_ptr[k] < min_s) min_s = s_ptr[k];
+            }
+            err["entry_speed"] = s_ptr[start_idx];
+            err["min_speed"] = min_s;
+            err["exit_speed"] = s_ptr[end_idx];
+        }
+    }
+
+    if (lap.has("delta")) {
+        PackedFloat32Array delta_data = lap["delta"];
+        if (delta_data.size() == n) {
+            int d_start = start_idx;
+            int d_end = end_idx;
+            if (is_point) {
+                double spm = sim->get_loaded_session_samples_per_meter();
+                if (spm <= 0.0) spm = sim->get_samples_per_meter();
+                spm = std::max(0.1, spm);
+                int type = err["type"];
+                int pre_m = (type == MISTAKE_OVER_SLOWING) ? 15 : 10;
+                int post_m = (type == MISTAKE_OVER_SLOWING) ? 35 : 15;
+                d_start = std::max(0, start_idx - (int)(pre_m * spm));
+                d_end = std::min(n - 1, end_idx + (int)(post_m * spm));
+            }
+            if (d_end > d_start) {
+                const float* d_ptr = delta_data.ptr();
+                float ds = d_ptr[d_start];
+                float de = d_ptr[d_end];
+                if (std::isfinite(ds) && std::isfinite(de)) {
+                    err["delta_loss_s"] = de - ds;
+                }
+            }
+        }
+    }
+}
+
 godot::Array DrivingAnalyzer::check_pedal_overlap(SimTelemetryManager* sim, const godot::Dictionary& lap) {
     godot::Array results;
     
@@ -147,18 +225,61 @@ godot::Array DrivingAnalyzer::check_pedal_overlap(SimTelemetryManager* sim, cons
 
     bool in_overlap = false;
     int accumulated_time = 0;
+    int overlap_start_idx = 0;
     float overlap_start_pos = 0.0f;
+    float peak_gas = 0.0f;
+    float peak_brake = 0.0f;
+    double sum_gas = 0.0;
+    double sum_brake = 0.0;
+    int sample_count = 0;
+
+    auto push_overlap = [&](int end_idx) {
+        if (accumulated_time > 200) { // > 200ms threshold
+            godot::Dictionary err;
+            err["type"] = MISTAKE_PEDAL_OVERLAP;
+            err["start_pos"] = overlap_start_pos;
+            err["end_pos"] = p_ptr[end_idx];
+            err["score"] = (float)accumulated_time;
+            err["duration_ms"] = accumulated_time;
+
+            godot::Dictionary details;
+            details["peak_throttle_pct"] = peak_gas;
+            details["peak_brake_pct"] = peak_brake;
+            if (sample_count > 0) {
+                details["avg_throttle_pct"] = (float)(sum_gas / sample_count);
+                details["avg_brake_pct"] = (float)(sum_brake / sample_count);
+            }
+            err["details"] = details;
+
+            populate_common_metrics(sim, lap, err, overlap_start_idx, end_idx);
+            results.push_back(err);
+        }
+    };
 
     for (int i = 0; i < size; ++i) {
-        if (g_ptr[i] > 0.10f && b_ptr[i] > 0.10f) {
+        if (g_ptr[i] > 5.0f && b_ptr[i] > 5.0f) {
             if (!in_overlap) {
                 in_overlap = true;
                 accumulated_time = 0;
+                overlap_start_idx = i;
                 overlap_start_pos = p_ptr[i];
+                peak_gas = g_ptr[i];
+                peak_brake = b_ptr[i];
+                sum_gas = g_ptr[i];
+                sum_brake = b_ptr[i];
+                sample_count = 1;
             } else if (i > 0) {
                 int dt = t_ptr[i] - t_ptr[i - 1];
-                if (dt >= 0 && dt < 500) accumulated_time += dt;
-                else in_overlap = false; // invalidate on large gap
+                if (dt >= 0 && dt < 500) {
+                    accumulated_time += dt;
+                    if (g_ptr[i] > peak_gas) peak_gas = g_ptr[i];
+                    if (b_ptr[i] > peak_brake) peak_brake = b_ptr[i];
+                    sum_gas += g_ptr[i];
+                    sum_brake += b_ptr[i];
+                    sample_count++;
+                } else {
+                    in_overlap = false; // invalidate on large gap
+                }
             }
         } else {
             if (in_overlap) {
@@ -166,14 +287,7 @@ godot::Array DrivingAnalyzer::check_pedal_overlap(SimTelemetryManager* sim, cons
                     int dt = t_ptr[i] - t_ptr[i - 1];
                     if (dt >= 0 && dt < 500) accumulated_time += dt;
                 }
-                if (accumulated_time > 200) { // > 200ms threshold
-                    godot::Dictionary err;
-                    err["type"] = MISTAKE_PEDAL_OVERLAP;
-                    err["start_pos"] = overlap_start_pos;
-                    err["end_pos"] = p_ptr[i];
-                    err["score"] = (float)accumulated_time; 
-                    results.push_back(err);
-                }
+                push_overlap(i);
                 in_overlap = false;
             }
         }
@@ -181,14 +295,7 @@ godot::Array DrivingAnalyzer::check_pedal_overlap(SimTelemetryManager* sim, cons
     
     // check if lap ended while in overlap
     if (in_overlap) {
-        if (accumulated_time > 200) {
-            godot::Dictionary err;
-            err["type"] = MISTAKE_PEDAL_OVERLAP;
-            err["start_pos"] = overlap_start_pos;
-            err["end_pos"] = p_ptr[size - 1];
-            err["score"] = (float)accumulated_time;
-            results.push_back(err);
-        }
+        push_overlap(size - 1);
     }
 
     return results;
@@ -200,7 +307,7 @@ godot::Array DrivingAnalyzer::check_coasting(SimTelemetryManager* sim, const god
     String time_ch = sim->get_channel_name("i_current_time");
     String gas_ch = sim->get_channel_name("throttle");
     String brake_ch = sim->get_channel_name("brake");
-    String speed_ch = sim->get_channel_name("speedKmh");
+    String speed_ch = sim->get_channel_name("speed");
     String pos_ch = sim->get_channel_name("normalized_car_position");
 
     if (!lap.has(time_ch) || !lap.has(gas_ch) || !lap.has(brake_ch) || !lap.has(speed_ch) || !lap.has(pos_ch)) {
@@ -226,13 +333,33 @@ godot::Array DrivingAnalyzer::check_coasting(SimTelemetryManager* sim, const god
 
     bool in_coasting = false;
     int accumulated_time = 0;
+    int coasting_start_idx = 0;
     float coasting_start_pos = 0.0f;
 
+    auto push_coasting = [&](int end_idx) {
+        if (accumulated_time > 500) {
+            godot::Dictionary err;
+            err["type"] = MISTAKE_COASTING;
+            err["start_pos"] = coasting_start_pos;
+            err["end_pos"] = p_ptr[end_idx];
+            err["score"] = (float)accumulated_time;
+            err["duration_ms"] = accumulated_time;
+
+            godot::Dictionary details;
+            details["speed_drop_kmh"] = std::max(0.0f, s_ptr[coasting_start_idx] - s_ptr[end_idx]);
+            err["details"] = details;
+
+            populate_common_metrics(sim, lap, err, coasting_start_idx, end_idx);
+            results.push_back(err);
+        }
+    };
+
     for (int i = 0; i < size; ++i) {
-        if (g_ptr[i] < 0.05f && b_ptr[i] < 0.05f && s_ptr[i] > 50.0f) {
+        if (g_ptr[i] < 5.0f && b_ptr[i] < 5.0f && s_ptr[i] > 50.0f) {
             if (!in_coasting) {
                 in_coasting = true;
                 accumulated_time = 0;
+                coasting_start_idx = i;
                 coasting_start_pos = p_ptr[i];
             } else if (i > 0) {
                 int dt = t_ptr[i] - t_ptr[i - 1];
@@ -245,28 +372,14 @@ godot::Array DrivingAnalyzer::check_coasting(SimTelemetryManager* sim, const god
                     int dt = t_ptr[i] - t_ptr[i - 1];
                     if (dt >= 0 && dt < 500) accumulated_time += dt;
                 }
-                if (accumulated_time > 500) {
-                    godot::Dictionary err;
-                    err["type"] = MISTAKE_COASTING;
-                    err["start_pos"] = coasting_start_pos;
-                    err["end_pos"] = p_ptr[i];
-                    err["score"] = (float)accumulated_time;
-                    results.push_back(err);
-                }
+                push_coasting(i);
                 in_coasting = false;
             }
         }
     }
     
     if (in_coasting) {
-        if (accumulated_time > 500) {
-            godot::Dictionary err;
-            err["type"] = MISTAKE_COASTING;
-            err["start_pos"] = coasting_start_pos;
-            err["end_pos"] = p_ptr[size - 1];
-            err["score"] = (float)accumulated_time;
-            results.push_back(err);
-        }
+        push_coasting(size - 1);
     }
     
     return results;
@@ -301,23 +414,60 @@ godot::Array DrivingAnalyzer::check_abs_abuse(SimTelemetryManager* sim, const go
 
     bool in_braking = false;
     int accumulated_braking_time = 0;
+    int braking_start_idx = 0;
     float braking_start_pos = 0.0f;
     int abs_active_time = 0;
+    float peak_brake = 0.0f;
+    double sum_brake = 0.0;
+    int brake_samples = 0;
+
+    auto push_abs_abuse = [&](int end_idx) {
+        if (accumulated_braking_time > 200) { // 200ms threshold
+            float abs_ratio = (float)abs_active_time / (float)accumulated_braking_time * 100.0f;
+            if (abs_ratio > 30.0f) { // 30% abs engagement
+                godot::Dictionary err;
+                err["type"] = MISTAKE_ABS_ABUSE;
+                err["start_pos"] = braking_start_pos;
+                err["end_pos"] = p_ptr[end_idx];
+                err["score"] = abs_ratio;
+                err["duration_ms"] = accumulated_braking_time;
+
+                godot::Dictionary details;
+                details["abs_active_ms"] = abs_active_time;
+                details["braking_duration_ms"] = accumulated_braking_time;
+                details["peak_brake_pct"] = peak_brake;
+                if (brake_samples > 0) {
+                    details["avg_brake_pct"] = (float)(sum_brake / brake_samples);
+                }
+                err["details"] = details;
+
+                populate_common_metrics(sim, lap, err, braking_start_idx, end_idx);
+                results.push_back(err);
+            }
+        }
+    };
 
     for (int i = 0; i < size; ++i) {
         if (b_ptr[i] > 5.0f) { // 5% threshold
             if (!in_braking) {
                 in_braking = true;
                 accumulated_braking_time = 0;
+                braking_start_idx = i;
                 braking_start_pos = p_ptr[i];
                 abs_active_time = 0;
+                peak_brake = b_ptr[i];
+                sum_brake = b_ptr[i];
+                brake_samples = 1;
             } else if (i > 0) {
                 int dt = t_ptr[i] - t_ptr[i - 1];
                 if (dt >= 0 && dt < 500) {
                     accumulated_braking_time += dt;
-                    if (a_ptr[i] > 0.5f) { // abs is active (50% threshold)
+                    if (a_ptr[i] > 0.5f) {
                         abs_active_time += dt;
                     }
+                    if (b_ptr[i] > peak_brake) peak_brake = b_ptr[i];
+                    sum_brake += b_ptr[i];
+                    brake_samples++;
                 } else {
                     in_braking = false;
                 }
@@ -331,17 +481,7 @@ godot::Array DrivingAnalyzer::check_abs_abuse(SimTelemetryManager* sim, const go
                         if (a_ptr[i] > 0.5f) abs_active_time += dt;
                     }
                 }
-                if (accumulated_braking_time > 200) { // 200ms threshold
-                    float abs_ratio = (float)abs_active_time / (float)accumulated_braking_time * 100.0f;
-                    if (abs_ratio > 30.0f) { // 30% abs engagement
-                        godot::Dictionary err;
-                        err["type"] = MISTAKE_ABS_ABUSE;
-                        err["start_pos"] = braking_start_pos;
-                        err["end_pos"] = p_ptr[i];
-                        err["score"] = abs_ratio;
-                        results.push_back(err);
-                    }
-                }
+                push_abs_abuse(i);
                 in_braking = false;
             }
         }
@@ -349,17 +489,7 @@ godot::Array DrivingAnalyzer::check_abs_abuse(SimTelemetryManager* sim, const go
     
     // check if lap ended while braking
     if (in_braking) {
-        if (accumulated_braking_time > 200) {
-            float abs_ratio = (float)abs_active_time / (float)accumulated_braking_time * 100.0f;
-            if (abs_ratio > 30.0f) {
-                godot::Dictionary err;
-                err["type"] = MISTAKE_ABS_ABUSE;
-                err["start_pos"] = braking_start_pos;
-                err["end_pos"] = p_ptr[size - 1];
-                err["score"] = abs_ratio;
-                results.push_back(err);
-            }
-        }
+        push_abs_abuse(size - 1);
     }
 
     return results;
@@ -407,18 +537,31 @@ godot::Array DrivingAnalyzer::check_trail_braking(SimTelemetryManager* sim, cons
 
         if (peak_brake < 80.0f) return; // not a heavy braking zone
 
+        // advance to the end of the peak
+        // plateau where release begins
+        int release_start_idx = peak_idx;
+        while (release_start_idx < end_idx && b_ptr[release_start_idx + 1] >= peak_brake - 2.0f) {
+            release_start_idx++;
+        }
+
         // analyze release phase
+        // (80ms rolling window)
         int n_samples = 0;
         float min_deriv = 0.0f;
         double sum_deriv = 0.0;
         double sum_sq_deriv = 0.0;
+        int w = release_start_idx;
 
-        for (int j = peak_idx + 1; j <= end_idx; ++j) {
-            float dt_sec = (t_ptr[j] - t_ptr[j - 1]) / 1000.0f;
-            if (dt_sec <= 0.001f) continue;
+        for (int j = release_start_idx + 1; j <= end_idx; ++j) {
+            if (t_ptr[j] <= t_ptr[j - 1]) continue;
 
-            float db = b_ptr[j] - b_ptr[j - 1];
-            float deriv = db / dt_sec;
+            while (w + 1 < j && (t_ptr[j] - t_ptr[w + 1]) >= 80) {
+                w++;
+            }
+
+            float win_dt = std::max(0.08f, (t_ptr[j] - t_ptr[w]) / 1000.0f);
+            float db = b_ptr[j] - b_ptr[w];
+            float deriv = db / win_dt;
 
             if (n_samples == 0 || deriv < min_deriv) {
                 min_deriv = deriv;
@@ -437,9 +580,18 @@ godot::Array DrivingAnalyzer::check_trail_braking(SimTelemetryManager* sim, cons
                 
                 godot::Dictionary err;
                 err["type"] = MISTAKE_TRAIL_BRAKING_SMOOTHNESS;
-                err["start_pos"] = p_ptr[peak_idx];
+                err["start_pos"] = p_ptr[release_start_idx];
                 err["end_pos"] = p_ptr[end_idx];
                 err["score"] = std::abs(min_deriv); // score as the peak release rate
+
+                godot::Dictionary details;
+                details["peak_brake_pct"] = peak_brake;
+                details["peak_release_rate"] = std::abs(min_deriv);
+                details["smoothness_std_dev"] = (float)std_dev;
+                details["release_duration_ms"] = std::max(0, t_ptr[end_idx] - t_ptr[release_start_idx]);
+                err["details"] = details;
+
+                populate_common_metrics(sim, lap, err, release_start_idx, end_idx);
                 results.push_back(err);
             }
         }
@@ -503,7 +655,27 @@ godot::Array DrivingAnalyzer::check_shift_duration_and_downshift(SimTelemetryMan
 
     bool in_neutral = false;
     int accumulated_time = 0;
+    int neutral_start_idx = 0;
     float neutral_start_pos = 0.0f;
+
+    auto push_slow_shift = [&](int end_idx) {
+        if (accumulated_time > 500) { // 500ms threshold
+            godot::Dictionary err;
+            err["type"] = MISTAKE_SLOW_SHIFT;
+            err["start_pos"] = neutral_start_pos;
+            err["end_pos"] = p_ptr[end_idx];
+            err["score"] = (float)accumulated_time;
+            err["duration_ms"] = accumulated_time;
+
+            godot::Dictionary details;
+            details["from_gear"] = neutral_start_idx > 0 ? g_ptr[neutral_start_idx - 1] : 0;
+            details["to_gear"] = g_ptr[end_idx];
+            err["details"] = details;
+
+            populate_common_metrics(sim, lap, err, neutral_start_idx, end_idx);
+            results.push_back(err);
+        }
+    };
 
     for (int i = 1; i < size; ++i) {
         // slow shift (time spent in neutral)
@@ -512,6 +684,7 @@ godot::Array DrivingAnalyzer::check_shift_duration_and_downshift(SimTelemetryMan
             if (!in_neutral) {
                 in_neutral = true;
                 accumulated_time = 0;
+                neutral_start_idx = i;
                 neutral_start_pos = p_ptr[i];
             } else {
                 int dt = t_ptr[i] - t_ptr[i - 1];
@@ -522,15 +695,7 @@ godot::Array DrivingAnalyzer::check_shift_duration_and_downshift(SimTelemetryMan
             if (in_neutral) {
                 int dt = t_ptr[i] - t_ptr[i - 1];
                 if (dt >= 0 && dt < 500) accumulated_time += dt;
-                
-                if (accumulated_time > 500) { // 500ms threshold
-                    godot::Dictionary err;
-                    err["type"] = MISTAKE_SLOW_SHIFT;
-                    err["start_pos"] = neutral_start_pos;
-                    err["end_pos"] = p_ptr[i];
-                    err["score"] = (float)accumulated_time;
-                    results.push_back(err);
-                }
+                push_slow_shift(i);
                 in_neutral = false;
             }
         }
@@ -547,20 +712,23 @@ godot::Array DrivingAnalyzer::check_shift_duration_and_downshift(SimTelemetryMan
                 err["start_pos"] = p_ptr[i];
                 err["end_pos"] = -1.0f; // point error
                 err["score"] = rpm_ratio * 100.0f; // score as percentage
+
+                godot::Dictionary details;
+                details["from_gear"] = g_ptr[i - 1];
+                details["to_gear"] = g_ptr[i];
+                details["rpm"] = r_ptr[i];
+                details["max_rpm"] = (int)max_rpm;
+                details["rpm_pct"] = rpm_ratio * 100.0f;
+                err["details"] = details;
+
+                populate_common_metrics(sim, lap, err, i, i);
                 results.push_back(err);
             }
         }
     }
 
     if (in_neutral) {
-        if (accumulated_time > 500) {
-            godot::Dictionary err;
-            err["type"] = MISTAKE_SLOW_SHIFT;
-            err["start_pos"] = neutral_start_pos;
-            err["end_pos"] = p_ptr[size - 1];
-            err["score"] = (float)accumulated_time;
-            results.push_back(err);
-        }
+        push_slow_shift(size - 1);
     }
 
     return results;
@@ -604,7 +772,9 @@ godot::Array DrivingAnalyzer::check_over_slowing(SimTelemetryManager* sim, const
     float last_triggered_pos = -1.0f;
     // ensure window is distance-based
     // (approx 10 meters on each side = 20 meters total)
-    int window = std::max(5, (int)(10.0 * sim->get_samples_per_meter()));
+    double spm = sim->get_loaded_session_samples_per_meter();
+    if (spm <= 0.0) spm = sim->get_samples_per_meter();
+    int window = std::max(5, (int)(10.0 * spm));
     
     for (int i = window; i < size - window; ++i) {
         // filter out high-speed straights,
@@ -658,6 +828,14 @@ godot::Array DrivingAnalyzer::check_over_slowing(SimTelemetryManager* sim, const
                                 err["start_pos"] = target_pos;
                                 err["end_pos"] = -1.0f; // point error
                                 err["score"] = speed_diff; // score is the km/h difference
+
+                                godot::Dictionary details;
+                                details["actual_min_speed"] = s_ptr[i];
+                                details["ref_min_speed"] = ref_min_speed;
+                                details["speed_diff"] = speed_diff;
+                                err["details"] = details;
+
+                                populate_common_metrics(sim, lap, err, i, i);
                                 results.push_back(err);
                                 
                                 last_triggered_pos = target_pos;
@@ -703,41 +881,66 @@ godot::Array DrivingAnalyzer::check_snap_oversteer(SimTelemetryManager* sim, con
     bool in_snap = false;
     int snap_start_idx = -1;
     float peak_jerk = 0.0f;
+    float peak_steer_rate = 0.0f;
+    float peak_yaw = 0.0f;
     int snap_end_time = 0;
     float prev_steer_rate = 0.0f;
+    int w = 0;
+
+    auto push_snap = [&](int end_idx) {
+        godot::Dictionary err;
+        err["type"] = MISTAKE_SNAP_OVERSTEER;
+        err["start_pos"] = p_ptr[snap_start_idx];
+        err["end_pos"] = p_ptr[end_idx];
+        err["score"] = peak_jerk;
+
+        godot::Dictionary details;
+        details["peak_jerk"] = peak_jerk;
+        details["peak_steer_rate"] = peak_steer_rate;
+        details["peak_yaw_rate"] = peak_yaw;
+        err["details"] = details;
+
+        populate_common_metrics(sim, lap, err, snap_start_idx, end_idx);
+        results.push_back(err);
+    };
 
     for (int i = 1; i < size; ++i) {
-        float dt_sec = (t_ptr[i] - t_ptr[i - 1]) / 1000.0f;
-        if (dt_sec <= 0.001f) continue;
+        int raw_dt = t_ptr[i] - t_ptr[i - 1];
+        if (raw_dt <= 1) continue;
 
+        while (w + 1 < i && (t_ptr[i] - t_ptr[w + 1]) >= 45) {
+            w++;
+        }
+
+        float dt_sec = std::max(0.012f, raw_dt / 1000.0f);
         float d_steer = st_ptr[i] - st_ptr[i - 1];
         float steer_rate = d_steer / dt_sec;
 
         if (i > 1) {
             float d_rate = steer_rate - prev_steer_rate;
             float jerk = std::abs(d_rate / dt_sec);
+            float abs_steer_rate = std::abs(steer_rate);
+            float window_d_steer = std::abs(st_ptr[i] - st_ptr[w]);
             float current_yaw = std::abs(y_ptr[i]);
 
             if (!in_snap) {
                 // for a real snap oversteer, we need high jerk,
                 // noticeable steering movement, and actual car rotation
-                if (jerk > 10000.0f && std::abs(steer_rate) > 150.0f && current_yaw > 15.0f) { 
+                if (jerk > 10000.0f && abs_steer_rate > 150.0f && window_d_steer >= 5.0f && current_yaw > 15.0f) {
                     in_snap = true;
                     snap_start_idx = i - 1;
                     peak_jerk = jerk;
+                    peak_steer_rate = abs_steer_rate;
+                    peak_yaw = current_yaw;
                     snap_end_time = t_ptr[i] + 500; // 500ms duration for the region
                 }
             } else {
                 if (jerk > peak_jerk) peak_jerk = jerk;
+                if (abs_steer_rate > peak_steer_rate) peak_steer_rate = abs_steer_rate;
+                if (current_yaw > peak_yaw) peak_yaw = current_yaw;
 
                 if (t_ptr[i] >= snap_end_time) {
-                    godot::Dictionary err;
-                    err["type"] = MISTAKE_SNAP_OVERSTEER;
-                    err["start_pos"] = p_ptr[snap_start_idx];
-                    err["end_pos"] = p_ptr[i];
-                    err["score"] = peak_jerk;
-                    results.push_back(err);
-                    
+                    push_snap(i);
                     in_snap = false;
                 }
             }
@@ -746,12 +949,7 @@ godot::Array DrivingAnalyzer::check_snap_oversteer(SimTelemetryManager* sim, con
     }
 
     if (in_snap) {
-        godot::Dictionary err;
-        err["type"] = MISTAKE_SNAP_OVERSTEER;
-        err["start_pos"] = p_ptr[snap_start_idx];
-        err["end_pos"] = p_ptr[size - 1];
-        err["score"] = peak_jerk;
-        results.push_back(err);
+        push_snap(size - 1);
     }
     return results;
 }
@@ -822,7 +1020,7 @@ godot::Array DrivingAnalyzer::check_throttle_flutter(SimTelemetryManager* sim, c
         int n_samples = 0;
         double sum_deriv = 0.0;
         double sum_sq_deriv = 0.0;
-        float max_gas = 0.0f;
+        float max_gas = g_ptr[start_idx];
         float total_abs_movement = 0.0f;
 
         for (int j = start_idx + 1; j <= end_idx; ++j) {
@@ -861,6 +1059,12 @@ godot::Array DrivingAnalyzer::check_throttle_flutter(SimTelemetryManager* sim, c
                     err["start_pos"] = p_ptr[start_idx];
                     err["end_pos"] = p_ptr[end_idx];
                     err["score"] = (float)std_dev; // standard deviation as flutter score
+                    godot::Dictionary details;
+                    details["max_throttle_pct"] = max_gas;
+                    details["fluctuation_std_dev"] = (float)std_dev;
+                    details["pedal_travel_pct"] = total_abs_movement;
+                    err["details"] = details;
+                    populate_common_metrics(sim, lap, err, start_idx, end_idx);
                     results.push_back(err);
                 }
             }
@@ -936,6 +1140,11 @@ godot::Array DrivingAnalyzer::check_loss_of_control(SimTelemetryManager* sim, co
             err["start_pos"] = p_ptr[start_idx];
             err["end_pos"] = p_ptr[end_idx];
             err["score"] = peak_slip; // max slip angle reached
+            godot::Dictionary details;
+            details["peak_slip_deg"] = peak_slip;
+            details["peak_yaw_rate"] = peak_yaw;
+            err["details"] = details;
+            populate_common_metrics(sim, lap, err, start_idx, end_idx);
             results.push_back(err);
         }
     };
@@ -1020,6 +1229,7 @@ godot::Array DrivingAnalyzer::check_understeer(SimTelemetryManager* sim, const g
     int understeer_start_idx = -1;
     float peak_steer_ratio = 0.0f;
     float peak_steer_diff = 0.0f;
+    float peak_steer = 0.0f;
 
     auto analyze_understeer = [&](int start_idx, int end_idx) {
         int duration = t_ptr[end_idx] - t_ptr[start_idx];
@@ -1033,6 +1243,12 @@ godot::Array DrivingAnalyzer::check_understeer(SimTelemetryManager* sim, const g
             err["start_pos"] = p_ptr[start_idx];
             err["end_pos"] = p_ptr[end_idx];
             err["score"] = peak_steer_ratio; // steer ratio
+            godot::Dictionary details;
+            details["peak_steer_ratio"] = peak_steer_ratio;
+            details["peak_steer_diff"] = peak_steer_diff;
+            details["peak_steer_pct"] = peak_steer;
+            err["details"] = details;
+            populate_common_metrics(sim, lap, err, start_idx, end_idx);
             results.push_back(err);
         }
     };
@@ -1052,8 +1268,8 @@ godot::Array DrivingAnalyzer::check_understeer(SimTelemetryManager* sim, const g
         float current_steer_raw = st_ptr[i];
         float current_yaw_raw = y_ptr[i];
         
-        // if signs are same; it's counter-steering, NOT understeering
-        if (current_steer_raw * current_yaw_raw > 0.0f) {
+        // if signs are opposite; it's counter-steering, NOT understeering
+        if (current_steer_raw * current_yaw_raw < 0.0f) {
             if (in_understeer) {
                 analyze_understeer(understeer_start_idx, i);
                 in_understeer = false;
@@ -1077,10 +1293,12 @@ godot::Array DrivingAnalyzer::check_understeer(SimTelemetryManager* sim, const g
                 understeer_start_idx = i;
                 peak_steer_ratio = current_steer / (current_yaw > 1.0f ? current_yaw : 1.0f);
                 peak_steer_diff = steer_diff;
+                peak_steer = current_steer;
             } else {
                 float current_ratio = current_steer / (current_yaw > 1.0f ? current_yaw : 1.0f);
                 if (current_ratio > peak_steer_ratio) peak_steer_ratio = current_ratio;
                 if (steer_diff > peak_steer_diff) peak_steer_diff = steer_diff;
+                if (current_steer > peak_steer) peak_steer = current_steer;
             }
         } else {
             if (in_understeer) {
