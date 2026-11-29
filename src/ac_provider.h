@@ -150,6 +150,7 @@ public:
     virtual godot::Dictionary calculate_lap_time_delta(const godot::String& target_file_path, int target_lap_index, const godot::String& current_file_path, int current_lap_index, const godot::PackedFloat32Array& reference_positions) override;
 
     virtual godot::String get_internal_channel_name(const godot::String& standard_name) override;
+    virtual bool supports_drs() const override { return true; }
 
 
 };

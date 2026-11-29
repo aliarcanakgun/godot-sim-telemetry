@@ -99,6 +99,7 @@ public:
     // utils
     Vector2 get_array_min_max(const Variant& arr);
     String get_channel_name(const String& standard_name);
+    bool supports_drs() const { return active_provider ? active_provider->supports_drs() : false; }
 };
 
 } // namespace godot

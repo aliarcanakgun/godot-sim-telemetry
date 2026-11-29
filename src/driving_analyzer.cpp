@@ -27,6 +27,7 @@ godot::Array DrivingAnalyzer::analyze_lap(SimTelemetryManager* sim, const godot:
     append_results(check_pedal_overlap(sim, lap));
     append_results(check_understeer(sim, lap));
     append_results(check_loss_of_control(sim, lap));
+    append_results(check_drs_usage(sim, lap));
 
     std::vector<godot::Dictionary> error_vec;
     for (int i = 0; i < errors.size(); ++i) {
@@ -1310,6 +1311,140 @@ godot::Array DrivingAnalyzer::check_understeer(SimTelemetryManager* sim, const g
     
     if (in_understeer) {
         analyze_understeer(understeer_start_idx, size - 1);
+    }
+
+    return results;
+}
+
+godot::Array DrivingAnalyzer::check_drs_usage(SimTelemetryManager* sim, const godot::Dictionary& lap) {
+    godot::Array results;
+    if (!sim->supports_drs()) return results;
+
+    godot::Dictionary static_data = sim->get_loaded_session_static_data();
+    if (static_data.has("hasDRS") && (int)static_data["hasDRS"] == 0) {
+        return results;
+    }
+
+    String time_ch = sim->get_channel_name("i_current_time");
+    String pos_ch = sim->get_channel_name("normalized_car_position");
+    String gas_ch = sim->get_channel_name("throttle");
+    String avail_ch = sim->get_channel_name("drs_available");
+    String enabled_ch = sim->get_channel_name("drs_enabled");
+    String drs_ch = sim->get_channel_name("drs");
+
+    if (!lap.has(time_ch) || !lap.has(pos_ch) || !lap.has(gas_ch) || !lap.has(avail_ch) || !lap.has(enabled_ch)) {
+        return results;
+    }
+
+    PackedInt32Array time_data = lap[time_ch];
+    PackedFloat32Array pos_data = lap[pos_ch];
+    PackedFloat32Array gas_data = lap[gas_ch];
+    PackedInt32Array avail_data = lap[avail_ch];
+    PackedInt32Array enabled_data = lap[enabled_ch];
+
+    int size = time_data.size();
+    if (size == 0 || size != pos_data.size() || size != gas_data.size() || size != avail_data.size() || size != enabled_data.size()) {
+        return results;
+    }
+
+    PackedFloat32Array drs_data;
+    const float* drs_ptr = nullptr;
+    if (lap.has(drs_ch)) {
+        drs_data = lap[drs_ch];
+        if (drs_data.size() == size) {
+            drs_ptr = drs_data.ptr();
+        }
+    }
+
+    const int32_t* t_ptr = time_data.ptr();
+    const float* p_ptr = pos_data.ptr();
+    const float* g_ptr = gas_data.ptr();
+    const int32_t* avail_ptr = avail_data.ptr();
+    const int32_t* en_ptr = enabled_data.ptr();
+
+    constexpr int LATE_DRS_MIN_MS = 200;
+    constexpr int MISSED_DRS_MIN_MS = 500;
+    constexpr float MISSED_DRS_MIN_THROTTLE = 80.0f;
+
+    bool prev_avail = avail_ptr[0] > 0;
+    bool in_zone = false;
+    bool activated = false;
+    int zone_start_idx = 0;
+    float zone_start_pos = 0.0f;
+    int zone_time_ms = 0;
+    float max_throttle = 0.0f;
+
+    auto push_missed = [&](int end_idx) {
+        if (zone_time_ms < MISSED_DRS_MIN_MS || max_throttle < MISSED_DRS_MIN_THROTTLE) {
+            return;
+        }
+        godot::Dictionary err;
+        err["type"] = MISTAKE_MISSED_DRS;
+        err["start_pos"] = zone_start_pos;
+        err["end_pos"] = p_ptr[end_idx];
+        err["score"] = (float)zone_time_ms;
+        err["duration_ms"] = zone_time_ms;
+
+        godot::Dictionary details;
+        details["zone_duration_ms"] = zone_time_ms;
+        err["details"] = details;
+
+        populate_common_metrics(sim, lap, err, zone_start_idx, end_idx);
+        results.push_back(err);
+    };
+
+    for (int i = 1; i < size; ++i) {
+        bool avail = avail_ptr[i] > 0;
+        bool enabled = (en_ptr[i] > 0) || (drs_ptr && drs_ptr[i] > 0.5f);
+
+        if (avail && !prev_avail) {
+            if (!enabled) {
+                in_zone = true;
+                activated = false;
+                zone_start_idx = i;
+                zone_start_pos = p_ptr[i];
+                zone_time_ms = 0;
+                max_throttle = g_ptr[i];
+            }
+        } else if (in_zone && avail) {
+            int dt = t_ptr[i] - t_ptr[i - 1];
+            if (dt >= 0 && dt < 500) {
+                zone_time_ms += dt;
+                if (g_ptr[i] > max_throttle) max_throttle = g_ptr[i];
+            } else {
+                in_zone = false;
+            }
+
+            if (in_zone && !activated && enabled) {
+                activated = true;
+                if (zone_time_ms >= LATE_DRS_MIN_MS) {
+                    godot::Dictionary err;
+                    err["type"] = MISTAKE_LATE_DRS;
+                    err["start_pos"] = zone_start_pos;
+                    err["end_pos"] = p_ptr[i];
+                    err["score"] = (float)zone_time_ms;
+                    err["duration_ms"] = zone_time_ms;
+
+                    godot::Dictionary details;
+                    details["delay_ms"] = zone_time_ms;
+                    err["details"] = details;
+
+                    populate_common_metrics(sim, lap, err, zone_start_idx, i);
+                    results.push_back(err);
+                }
+            }
+        } else if (in_zone && !avail) {
+            if (!activated) {
+                push_missed(i - 1);
+            }
+            in_zone = false;
+        }
+
+        prev_avail = avail;
+    }
+
+    if (in_zone && !activated) {
+        push_missed(size - 1);
     }
 
     return results;

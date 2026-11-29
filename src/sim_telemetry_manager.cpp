@@ -60,6 +60,8 @@ void SimTelemetryManager::_bind_methods() {
     BIND_ENUM_CONSTANT(MISTAKE_MINOR_OVERSTEER);
     BIND_ENUM_CONSTANT(MISTAKE_UNDERSTEER);
     BIND_ENUM_CONSTANT(MISTAKE_HEAVY_UNDERSTEER);
+    BIND_ENUM_CONSTANT(MISTAKE_LATE_DRS);
+    BIND_ENUM_CONSTANT(MISTAKE_MISSED_DRS);
 
     BIND_ENUM_CONSTANT(COMPRESSION_NONE);
     BIND_ENUM_CONSTANT(COMPRESSION_ZSTD);
@@ -95,6 +97,7 @@ void SimTelemetryManager::_bind_methods() {
     ClassDB::bind_method(D_METHOD("analyze_lap", "lap_data", "reference_lap_data"), &SimTelemetryManager::analyze_lap, DEFVAL(Dictionary()));
     ClassDB::bind_method(D_METHOD("get_array_min_max", "array"), &SimTelemetryManager::get_array_min_max);
     ClassDB::bind_method(D_METHOD("get_channel_name", "standard_name"), &SimTelemetryManager::get_channel_name);
+    ClassDB::bind_method(D_METHOD("supports_drs"), &SimTelemetryManager::supports_drs);
 
     ClassDB::add_signal("SimTelemetryManager", MethodInfo("connection_lost"));
     ClassDB::add_signal("SimTelemetryManager", MethodInfo("session_auto_saved", PropertyInfo(Variant::STRING, "file_path")));

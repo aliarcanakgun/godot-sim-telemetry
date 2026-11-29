@@ -23,6 +23,7 @@ private:
     static godot::Array check_pedal_overlap(SimTelemetryManager* sim, const godot::Dictionary& lap);
     static godot::Array check_understeer(SimTelemetryManager* sim, const godot::Dictionary& lap);
     static godot::Array check_loss_of_control(SimTelemetryManager* sim, const godot::Dictionary& lap);
+    static godot::Array check_drs_usage(SimTelemetryManager* sim, const godot::Dictionary& lap);
 };
 
 } // namespace godot
