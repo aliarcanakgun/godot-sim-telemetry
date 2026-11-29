@@ -109,6 +109,11 @@ An object holding telemetry data channels for a specific lap or a live snapshot.
 * **Efficient Output Files:** The binary output file contains serialized telemetry channels chunked by lap. The session writes memory to disk only when finished or abruptly disconnected, keeping disk overhead low.
 * **Platform:** Currently strictly Windows-only due to reliance on Win32 memory sharing APIs (`OpenFileMapping`, `MapViewOfFile`, etc.).
 
+### License
+Copyright (C) 2026 Ali Arcan Akgün
+
+This project is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**. See the [LICENSE](LICENSE) file for details.
+
 ---
 
 **Note:** A more comprehensive documentation / Wiki will be added in the future.
