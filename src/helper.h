@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Ali Arcan Akgün
+
 #pragma once
 #include <godot_cpp/variant/string.hpp>
 #include <godot_cpp/variant/packed_float32_array.hpp>

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Ali Arcan Akgün
+
 #include "sim_telemetry_manager.h"
 #include "ac_provider.h"
 #include "acc_provider.h"

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Ali Arcan Akgün
+
 #pragma once
 
 // SimStatusType is mostly unused because telemetry is only recorded

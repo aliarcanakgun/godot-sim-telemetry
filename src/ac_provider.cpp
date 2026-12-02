@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Ali Arcan Akgün
+
 #include "ac_provider.h"
 #include "helper.h"
 #include <godot_cpp/classes/project_settings.hpp>

@@ -112,7 +112,9 @@ An object holding telemetry data channels for a specific lap or a live snapshot.
 ### License
 Copyright (C) 2026 Ali Arcan Akgün
 
-This project is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**. See the [LICENSE](LICENSE) file for details.
+This project is dual-licensed:
+* **Open Source:** Licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0-only)**. See the [LICENSE](LICENSE) file for details.
+* **Commercial:** If you wish to use this extension (in whole or in part) in a proprietary or closed-source product without the obligations of AGPLv3, commercial licenses are available. Please contact **contact@3adynamics.com** for inquiries.
 
 ---
 
