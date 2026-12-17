@@ -1203,31 +1203,143 @@ godot::Array DrivingAnalyzer::check_understeer(SimTelemetryManager* sim, const g
     godot::Array results;
     
     String time_ch = sim->get_channel_name("i_current_time");
-    String steer_ch = sim->get_channel_name("steer_angle");
     String pos_ch = sim->get_channel_name("normalized_car_position");
-    String yaw_ch = sim->get_channel_name("yaw_rate");
     String speed_ch = sim->get_channel_name("speed");
 
-    if (!lap.has(time_ch) || !lap.has(steer_ch) || !lap.has(pos_ch) || !lap.has(yaw_ch) || !lap.has(speed_ch)) {
+    if (!lap.has(time_ch) || !lap.has(pos_ch) || !lap.has(speed_ch)) {
         return results;
     }
 
     PackedInt32Array time_data = lap[time_ch];
-    PackedFloat32Array steer_data = lap[steer_ch];
     PackedFloat32Array pos_data = lap[pos_ch];
-    PackedFloat32Array yaw_data = lap[yaw_ch];
     PackedFloat32Array speed_data = lap[speed_ch];
 
     int size = time_data.size();
-    if (size == 0 || size != steer_data.size() || size != pos_data.size() || size != yaw_data.size() || size != speed_data.size()) {
+    if (size == 0 || size != pos_data.size() || size != speed_data.size()) {
         return results;
     }
 
     const int32_t* t_ptr = time_data.ptr();
-    const float* st_ptr = steer_data.ptr();
     const float* p_ptr = pos_data.ptr();
-    const float* y_ptr = yaw_data.ptr();
     const float* s_ptr = speed_data.ptr();
+
+    String us_ch = sim->get_channel_name("understeer_angle");
+    if (lap.has(us_ch)) {
+        PackedFloat32Array us_data = lap[us_ch];
+        if (us_data.size() == size) {
+            const float* us_ptr = us_data.ptr();
+
+            String latg_ch = sim->get_channel_name("lateral_g");
+            PackedFloat32Array latg_data;
+            const float* latg_ptr = nullptr;
+            if (lap.has(latg_ch)) {
+                latg_data = lap[latg_ch];
+                if (latg_data.size() == size) latg_ptr = latg_data.ptr();
+            }
+
+            String fl_ch = sim->get_channel_name("slip_angle_fl");
+            String fr_ch = sim->get_channel_name("slip_angle_fr");
+            String rl_ch = sim->get_channel_name("slip_angle_rl");
+            String rr_ch = sim->get_channel_name("slip_angle_rr");
+            PackedFloat32Array fl_data, fr_data, rl_data, rr_data;
+            const float* fl_ptr = nullptr;
+            const float* fr_ptr = nullptr;
+            const float* rl_ptr = nullptr;
+            const float* rr_ptr = nullptr;
+            if (lap.has(fl_ch) && lap.has(fr_ch) && lap.has(rl_ch) && lap.has(rr_ch)) {
+                fl_data = lap[fl_ch]; fr_data = lap[fr_ch];
+                rl_data = lap[rl_ch]; rr_data = lap[rr_ch];
+                if (fl_data.size() == size && fr_data.size() == size && rl_data.size() == size && rr_data.size() == size) {
+                    fl_ptr = fl_data.ptr(); fr_ptr = fr_data.ptr();
+                    rl_ptr = rl_data.ptr(); rr_ptr = rr_data.ptr();
+                }
+            }
+
+            bool in_understeer = false;
+            int start_idx = -1;
+            float peak_us = 0.0f;
+            float peak_front = 0.0f;
+            float peak_rear = 0.0f;
+
+            auto push_understeer = [&](int s_i, int e_i) {
+                int duration = t_ptr[e_i] - t_ptr[s_i];
+                if (duration <= 300) return;
+                godot::Dictionary err;
+                err["type"] = (peak_us >= 4.5f) ? MISTAKE_HEAVY_UNDERSTEER : MISTAKE_UNDERSTEER;
+                err["start_pos"] = p_ptr[s_i];
+                err["end_pos"] = p_ptr[e_i];
+                err["score"] = peak_us;
+
+                godot::Dictionary details;
+                details["peak_understeer_deg"] = peak_us;
+                if (fl_ptr) {
+                    details["peak_front_slip_deg"] = peak_front;
+                    details["peak_rear_slip_deg"] = peak_rear;
+                }
+                err["details"] = details;
+                populate_common_metrics(sim, lap, err, s_i, e_i);
+                results.push_back(err);
+            };
+
+            for (int i = 0; i < size; ++i) {
+                if (s_ptr[i] < 50.0f) {
+                    if (in_understeer) {
+                        push_understeer(start_idx, i - 1);
+                        in_understeer = false;
+                    }
+                    continue;
+                }
+
+                float us = us_ptr[i];
+                bool cornering = !latg_ptr || std::abs(latg_ptr[i]) > 0.5f;
+
+                if (!in_understeer) {
+                    if (us > 2.5f && cornering) {
+                        in_understeer = true;
+                        start_idx = i;
+                        peak_us = us;
+                        if (fl_ptr) {
+                            peak_front = (std::abs(fl_ptr[i]) + std::abs(fr_ptr[i])) * 0.5f;
+                            peak_rear = (std::abs(rl_ptr[i]) + std::abs(rr_ptr[i])) * 0.5f;
+                        }
+                    }
+                } else {
+                    if (us > peak_us) {
+                        peak_us = us;
+                        if (fl_ptr) {
+                            peak_front = (std::abs(fl_ptr[i]) + std::abs(fr_ptr[i])) * 0.5f;
+                            peak_rear = (std::abs(rl_ptr[i]) + std::abs(rr_ptr[i])) * 0.5f;
+                        }
+                    }
+                    if (us < 1.5f) {
+                        push_understeer(start_idx, i);
+                        in_understeer = false;
+                    }
+                }
+            }
+
+            if (in_understeer) {
+                push_understeer(start_idx, size - 1);
+            }
+            return results;
+        }
+    }
+
+    // fallback to old method
+    String steer_ch = sim->get_channel_name("steer_angle");
+    String yaw_ch = sim->get_channel_name("yaw_rate");
+    if (!lap.has(steer_ch) || !lap.has(yaw_ch)) {
+        return results;
+    }
+
+    PackedFloat32Array steer_data = lap[steer_ch];
+    PackedFloat32Array yaw_data = lap[yaw_ch];
+    if (size != steer_data.size() || size != yaw_data.size()) {
+        return results;
+    }
+
+    const float* st_ptr = steer_data.ptr();
+    const float* y_ptr = yaw_data.ptr();
 
     bool in_understeer = false;
     int understeer_start_idx = -1;

@@ -467,6 +467,7 @@ Dictionary ACCProvider::_lap_to_dict(const ACC_LapDataChannels& c) {
     d["localVelocity_x"] = to_float_array(c.localVelocity_x);
     d["localVelocity_y"] = to_float_array(c.localVelocity_y);
     d["localVelocity_z"] = to_float_array(c.localVelocity_z);
+    d["chassisSlipAngle"] = calc_chassis_slip_angle(c.localVelocity_x, c.localVelocity_z);
     
     d["carDamage_0"] = to_float_array(c.carDamage_0);
     d["carDamage_1"] = to_float_array(c.carDamage_1);
@@ -500,7 +501,16 @@ Dictionary ACCProvider::_lap_to_dict(const ACC_LapDataChannels& c) {
     d["fx_FL"] = to_float_array(c.fx_FL); d["fx_FR"] = to_float_array(c.fx_FR); d["fx_RL"] = to_float_array(c.fx_RL); d["fx_RR"] = to_float_array(c.fx_RR);
     d["fy_FL"] = to_float_array(c.fy_FL); d["fy_FR"] = to_float_array(c.fy_FR); d["fy_RL"] = to_float_array(c.fy_RL); d["fy_RR"] = to_float_array(c.fy_RR);
     d["slipRatio_FL"] = to_float_array(c.slipRatio_FL); d["slipRatio_FR"] = to_float_array(c.slipRatio_FR); d["slipRatio_RL"] = to_float_array(c.slipRatio_RL); d["slipRatio_RR"] = to_float_array(c.slipRatio_RR);
-    d["slipAngle_FL"] = to_float_array(c.slipAngle_FL); d["slipAngle_FR"] = to_float_array(c.slipAngle_FR); d["slipAngle_RL"] = to_float_array(c.slipAngle_RL); d["slipAngle_RR"] = to_float_array(c.slipAngle_RR);
+    PackedFloat32Array slip_fl = to_float_array(c.slipAngle_FL);
+    PackedFloat32Array slip_fr = to_float_array(c.slipAngle_FR);
+    PackedFloat32Array slip_rl = to_float_array(c.slipAngle_RL);
+    PackedFloat32Array slip_rr = to_float_array(c.slipAngle_RR);
+    d["slipAngle_FL"] = slip_fl; d["slipAngle_FR"] = slip_fr; d["slipAngle_RL"] = slip_rl; d["slipAngle_RR"] = slip_rr;
+
+    double spm = loaded_session_samples_per_meter > 0.0 ? loaded_session_samples_per_meter : samples_per_meter;
+    int balance_smooth_win = std::max(3, (int)std::round(2.0 * spm));
+    if (balance_smooth_win % 2 == 0) balance_smooth_win += 1;
+    d["understeerAngle"] = calc_understeer_angle(slip_fl, slip_fr, slip_rl, slip_rr, c.speedKmh, balance_smooth_win);
     
     d["tcinAction"] = to_int_array(c.tcinAction);
     d["absInAction"] = to_int_array(c.absInAction);
@@ -699,6 +709,8 @@ String ACCProvider::get_internal_channel_name(const String& standard_name) {
     if (standard_name == "local_angular_vel_x") return "localAngularVel_x";
     if (standard_name == "yaw_rate") return "localAngularVel_y";
     if (standard_name == "local_angular_vel_z") return "localAngularVel_z";
+    if (standard_name == "chassis_slip_angle") return "chassisSlipAngle";
+    if (standard_name == "understeer_angle") return "understeerAngle";
     
     if (standard_name == "heading") return "heading";
     if (standard_name == "pitch") return "pitch";

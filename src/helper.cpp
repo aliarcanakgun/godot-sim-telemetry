@@ -103,3 +103,163 @@ PackedFloat32Array calc_derivative(const std::vector<float>& values, const std::
     smooth_float_array(arr, smoothing_window);
     return arr;
 }
+
+PackedFloat32Array calc_chassis_slip_angle(const std::vector<float>& local_vel_x, const std::vector<float>& local_vel_z) {
+    PackedFloat32Array arr;
+    size_t n = std::min(local_vel_x.size(), local_vel_z.size());
+    if (n == 0) return arr;
+
+    arr.resize(n);
+    float* ptr = arr.ptrw();
+    constexpr float RAD_TO_DEG = 57.2957795f;
+
+    for (size_t i = 0; i < n; ++i) {
+        float vx = local_vel_x[i];
+        float vz = local_vel_z[i];
+        if ((vx * vx + vz * vz) < 25.0f) {
+            ptr[i] = 0.0f;
+            continue;
+        }
+        ptr[i] = std::atan2(vx, vz) * RAD_TO_DEG;
+    }
+
+    return arr;
+}
+
+PackedFloat32Array calc_tyre_slip_angle(
+    const std::vector<float>& px, const std::vector<float>& py, const std::vector<float>& pz,
+    const std::vector<float>& nx, const std::vector<float>& ny, const std::vector<float>& nz,
+    const std::vector<float>& hx, const std::vector<float>& hy, const std::vector<float>& hz,
+    const std::vector<float>& speed_kmh, const std::vector<float>& wheel_load,
+    double samples_per_meter) {
+
+    PackedFloat32Array arr;
+    size_t n = std::min({
+        px.size(), py.size(), pz.size(),
+        nx.size(), ny.size(), nz.size(),
+        hx.size(), hy.size(), hz.size(),
+        speed_kmh.size(), wheel_load.size()
+    });
+    if (n < 2) return arr;
+
+    if (samples_per_meter <= 0.0) samples_per_meter = 1.0;
+    int step = std::max(1, static_cast<int>(std::round(0.5 * samples_per_meter)));
+
+    arr.resize(n);
+    float* ptr = arr.ptrw();
+    constexpr float RAD_TO_DEG = 57.2957795f;
+
+    auto is_valid_point = [&](size_t idx) -> bool {
+        if (wheel_load[idx] <= 1.0f) return false;
+        float x = px[idx], y = py[idx], z = pz[idx];
+        return (x * x + y * y + z * z) > 1e-4f;
+    };
+
+    for (size_t i = 0; i < n; ++i) {
+        if (speed_kmh[i] < 18.0f || !is_valid_point(i)) {
+            ptr[i] = 0.0f;
+            continue;
+        }
+
+        float cnx = nx[i], cny = ny[i], cnz = nz[i];
+        float n_len = std::sqrt(cnx * cnx + cny * cny + cnz * cnz);
+        if (n_len < 0.5f) {
+            cnx = 0.0f; cny = 1.0f; cnz = 0.0f;
+        } else {
+            float inv = 1.0f / n_len;
+            cnx *= inv; cny *= inv; cnz *= inv;
+        }
+
+        // ac heading points backwards
+        float chx = -hx[i], chy = -hy[i], chz = -hz[i];
+        float h_dot_n = chx * cnx + chy * cny + chz * cnz;
+        chx -= h_dot_n * cnx;
+        chy -= h_dot_n * cny;
+        chz -= h_dot_n * cnz;
+        float h_len = std::sqrt(chx * chx + chy * chy + chz * chz);
+        if (h_len < 0.5f) {
+            ptr[i] = 0.0f;
+            continue;
+        }
+        float inv_h = 1.0f / h_len;
+        chx *= inv_h; chy *= inv_h; chz *= inv_h;
+
+        size_t i1 = (i >= static_cast<size_t>(step)) ? (i - step) : 0;
+        size_t i2 = std::min(n - 1, i + step);
+        if (!is_valid_point(i1)) i1 = i;
+        if (!is_valid_point(i2)) i2 = i;
+        if (i1 == i2) {
+            ptr[i] = 0.0f;
+            continue;
+        }
+
+        float dx = px[i2] - px[i1];
+        float dy = py[i2] - py[i1];
+        float dz = pz[i2] - pz[i1];
+        float d_sq = dx * dx + dy * dy + dz * dz;
+        if (d_sq < 1e-4f || d_sq > 400.0f) {
+            ptr[i] = 0.0f;
+            continue;
+        }
+
+        float d_dot_n = dx * cnx + dy * cny + dz * cnz;
+        float vx = dx - d_dot_n * cnx;
+        float vy = dy - d_dot_n * cny;
+        float vz = dz - d_dot_n * cnz;
+        if ((vx * vx + vy * vy + vz * vz) < 1e-4f) {
+            ptr[i] = 0.0f;
+            continue;
+        }
+
+        float rx = cny * chz - cnz * chy;
+        float ry = cnz * chx - cnx * chz;
+        float rz = cnx * chy - cny * chx;
+
+        float v_long = vx * chx + vy * chy + vz * chz;
+        float v_lat = vx * rx + vy * ry + vz * rz;
+        // match acc sign convention
+        ptr[i] = std::atan2(-v_lat, v_long) * RAD_TO_DEG;
+    }
+
+    int smooth_win = std::max(3, static_cast<int>(std::round(1.5 * samples_per_meter)));
+    if (smooth_win % 2 == 0) smooth_win += 1;
+    smooth_float_array(arr, smooth_win);
+    return arr;
+}
+
+PackedFloat32Array calc_understeer_angle(
+    const PackedFloat32Array& slip_fl, const PackedFloat32Array& slip_fr,
+    const PackedFloat32Array& slip_rl, const PackedFloat32Array& slip_rr,
+    const std::vector<float>& speed_kmh, int smoothing_window) {
+
+    PackedFloat32Array arr;
+    size_t n = std::min({
+        (size_t)slip_fl.size(), (size_t)slip_fr.size(),
+        (size_t)slip_rl.size(), (size_t)slip_rr.size(),
+        speed_kmh.size()
+    });
+    if (n == 0) return arr;
+
+    arr.resize(n);
+    float* ptr = arr.ptrw();
+    const float* fl = slip_fl.ptr();
+    const float* fr = slip_fr.ptr();
+    const float* rl = slip_rl.ptr();
+    const float* rr = slip_rr.ptr();
+
+    // + understeer, - oversteer
+    for (size_t i = 0; i < n; ++i) {
+        if (speed_kmh[i] < 25.0f) {
+            ptr[i] = 0.0f;
+            continue;
+        }
+        float front_slip = (std::abs(fl[i]) + std::abs(fr[i])) * 0.5f;
+        float rear_slip = (std::abs(rl[i]) + std::abs(rr[i])) * 0.5f;
+        ptr[i] = front_slip - rear_slip;
+    }
+
+    if (smoothing_window >= 3) {
+        smooth_float_array(arr, smoothing_window);
+    }
+    return arr;
+}

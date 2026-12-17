@@ -436,6 +436,38 @@ Dictionary ACProvider::_lap_to_dict(const AC_LapDataChannels& c) {
     d["localVelocity_x"] = to_float_array(c.localVelocity_x);
     d["localVelocity_y"] = to_float_array(c.localVelocity_y);
     d["localVelocity_z"] = to_float_array(c.localVelocity_z);
+
+    double spm = loaded_session_samples_per_meter > 0.0 ? loaded_session_samples_per_meter : samples_per_meter;
+    int balance_smooth_win = std::max(3, (int)std::round(2.0 * spm));
+    if (balance_smooth_win % 2 == 0) balance_smooth_win += 1;
+
+    PackedFloat32Array slip_fl = calc_tyre_slip_angle(
+        c.tyreContactPoint_fl_x, c.tyreContactPoint_fl_y, c.tyreContactPoint_fl_z,
+        c.tyreContactNormal_fl_x, c.tyreContactNormal_fl_y, c.tyreContactNormal_fl_z,
+        c.tyreContactHeading_fl_x, c.tyreContactHeading_fl_y, c.tyreContactHeading_fl_z,
+        c.speedKmh, c.wheelLoad_fl, spm);
+    PackedFloat32Array slip_fr = calc_tyre_slip_angle(
+        c.tyreContactPoint_fr_x, c.tyreContactPoint_fr_y, c.tyreContactPoint_fr_z,
+        c.tyreContactNormal_fr_x, c.tyreContactNormal_fr_y, c.tyreContactNormal_fr_z,
+        c.tyreContactHeading_fr_x, c.tyreContactHeading_fr_y, c.tyreContactHeading_fr_z,
+        c.speedKmh, c.wheelLoad_fr, spm);
+    PackedFloat32Array slip_rl = calc_tyre_slip_angle(
+        c.tyreContactPoint_rl_x, c.tyreContactPoint_rl_y, c.tyreContactPoint_rl_z,
+        c.tyreContactNormal_rl_x, c.tyreContactNormal_rl_y, c.tyreContactNormal_rl_z,
+        c.tyreContactHeading_rl_x, c.tyreContactHeading_rl_y, c.tyreContactHeading_rl_z,
+        c.speedKmh, c.wheelLoad_rl, spm);
+    PackedFloat32Array slip_rr = calc_tyre_slip_angle(
+        c.tyreContactPoint_rr_x, c.tyreContactPoint_rr_y, c.tyreContactPoint_rr_z,
+        c.tyreContactNormal_rr_x, c.tyreContactNormal_rr_y, c.tyreContactNormal_rr_z,
+        c.tyreContactHeading_rr_x, c.tyreContactHeading_rr_y, c.tyreContactHeading_rr_z,
+        c.speedKmh, c.wheelLoad_rr, spm);
+
+    d["slipAngle_FL"] = slip_fl;
+    d["slipAngle_FR"] = slip_fr;
+    d["slipAngle_RL"] = slip_rl;
+    d["slipAngle_RR"] = slip_rr;
+    d["chassisSlipAngle"] = calc_chassis_slip_angle(c.localVelocity_x, c.localVelocity_z);
+    d["understeerAngle"] = calc_understeer_angle(slip_fl, slip_fr, slip_rl, slip_rr, c.speedKmh, balance_smooth_win);
     
     d["carDamage_0"] = to_float_array(c.carDamage_0);
     d["carDamage_1"] = to_float_array(c.carDamage_1);
@@ -582,6 +614,12 @@ String ACProvider::get_internal_channel_name(const String& standard_name) {
     if (standard_name == "local_angular_vel_x") return "localAngularVel_x";
     if (standard_name == "yaw_rate") return "localAngularVel_y";
     if (standard_name == "local_angular_vel_z") return "localAngularVel_z";
+    if (standard_name == "chassis_slip_angle") return "chassisSlipAngle";
+    if (standard_name == "understeer_angle") return "understeerAngle";
+    if (standard_name == "slip_angle_fl") return "slipAngle_FL";
+    if (standard_name == "slip_angle_fr") return "slipAngle_FR";
+    if (standard_name == "slip_angle_rl") return "slipAngle_RL";
+    if (standard_name == "slip_angle_rr") return "slipAngle_RR";
     
     if (standard_name == "heading") return "heading";
     if (standard_name == "pitch") return "pitch";

@@ -18,6 +18,17 @@ godot::String wchar_to_gdstring(const wchar_t* wstr, size_t len);
 
 void smooth_float_array(godot::PackedFloat32Array& arr, int window_size = 15);
 godot::PackedFloat32Array calc_derivative(const std::vector<float>& values, const std::vector<int32_t>& time_ms, int smoothing_window, float multiplier = 1.0f);
+godot::PackedFloat32Array calc_chassis_slip_angle(const std::vector<float>& local_vel_x, const std::vector<float>& local_vel_z);
+godot::PackedFloat32Array calc_tyre_slip_angle(
+    const std::vector<float>& px, const std::vector<float>& py, const std::vector<float>& pz,
+    const std::vector<float>& nx, const std::vector<float>& ny, const std::vector<float>& nz,
+    const std::vector<float>& hx, const std::vector<float>& hy, const std::vector<float>& hz,
+    const std::vector<float>& speed_kmh, const std::vector<float>& wheel_load,
+    double samples_per_meter);
+godot::PackedFloat32Array calc_understeer_angle(
+    const godot::PackedFloat32Array& slip_fl, const godot::PackedFloat32Array& slip_fr,
+    const godot::PackedFloat32Array& slip_rl, const godot::PackedFloat32Array& slip_rr,
+    const std::vector<float>& speed_kmh, int smoothing_window);
 
 // helper functions to build arrays fast
 template<typename T>
