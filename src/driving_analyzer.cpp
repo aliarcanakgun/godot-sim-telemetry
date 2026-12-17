@@ -858,28 +858,156 @@ godot::Array DrivingAnalyzer::check_snap_oversteer(SimTelemetryManager* sim, con
     godot::Array results;
     
     String time_ch = sim->get_channel_name("i_current_time");
-    String steer_ch = sim->get_channel_name("steer_angle");
     String pos_ch = sim->get_channel_name("normalized_car_position");
     String yaw_ch = sim->get_channel_name("yaw_rate");
 
-    if (!lap.has(time_ch) || !lap.has(steer_ch) || !lap.has(pos_ch) || !lap.has(yaw_ch)) {
+    if (!lap.has(time_ch) || !lap.has(pos_ch) || !lap.has(yaw_ch)) {
         return results;
     }
 
     PackedInt32Array time_data = lap[time_ch];
-    PackedFloat32Array steer_data = lap[steer_ch];
     PackedFloat32Array pos_data = lap[pos_ch];
     PackedFloat32Array yaw_data = lap[yaw_ch];
 
     int size = time_data.size();
-    if (size == 0 || size != steer_data.size() || size != pos_data.size() || size != yaw_data.size()) {
+    if (size == 0 || size != pos_data.size() || size != yaw_data.size()) {
         return results;
     }
 
     const int32_t* t_ptr = time_data.ptr();
-    const float* st_ptr = steer_data.ptr();
     const float* p_ptr = pos_data.ptr();
     const float* y_ptr = yaw_data.ptr();
+
+    String us_ch = sim->get_channel_name("understeer_angle");
+    String speed_ch = sim->get_channel_name("speed");
+    if (lap.has(us_ch) && lap.has(speed_ch)) {
+        PackedFloat32Array us_data = lap[us_ch];
+        PackedFloat32Array speed_data = lap[speed_ch];
+        if (us_data.size() == size && speed_data.size() == size) {
+            const float* us_ptr = us_data.ptr();
+            const float* s_ptr = speed_data.ptr();
+
+            String fl_ch = sim->get_channel_name("slip_angle_fl");
+            String fr_ch = sim->get_channel_name("slip_angle_fr");
+            String rl_ch = sim->get_channel_name("slip_angle_rl");
+            String rr_ch = sim->get_channel_name("slip_angle_rr");
+            PackedFloat32Array fl_data, fr_data, rl_data, rr_data;
+            const float* fl_ptr = nullptr;
+            const float* fr_ptr = nullptr;
+            const float* rl_ptr = nullptr;
+            const float* rr_ptr = nullptr;
+            if (lap.has(fl_ch) && lap.has(fr_ch) && lap.has(rl_ch) && lap.has(rr_ch)) {
+                fl_data = lap[fl_ch]; fr_data = lap[fr_ch];
+                rl_data = lap[rl_ch]; rr_data = lap[rr_ch];
+                if (fl_data.size() == size && fr_data.size() == size && rl_data.size() == size && rr_data.size() == size) {
+                    fl_ptr = fl_data.ptr(); fr_ptr = fr_data.ptr();
+                    rl_ptr = rl_data.ptr(); rr_ptr = rr_data.ptr();
+                }
+            }
+
+            bool in_os = false;
+            int start_idx = -1;
+            float peak_os = 0.0f;
+            float peak_os_rate = 0.0f;
+            float peak_yaw = 0.0f;
+            float peak_front = 0.0f;
+            float peak_rear = 0.0f;
+            int w = 0;
+
+            auto push_oversteer = [&](int s_i, int e_i) {
+                if (peak_os < 3.0f || peak_yaw < 15.0f) return;
+                int dur = t_ptr[e_i] - t_ptr[s_i];
+                bool is_snap = peak_os_rate >= 12.0f;
+                if (!is_snap && dur <= 250) return;
+
+                godot::Dictionary err;
+                err["type"] = is_snap ? MISTAKE_SNAP_OVERSTEER : MISTAKE_MINOR_OVERSTEER;
+                err["start_pos"] = p_ptr[s_i];
+                err["end_pos"] = p_ptr[e_i];
+                err["score"] = peak_os;
+
+                godot::Dictionary details;
+                details["peak_oversteer_deg"] = peak_os;
+                details["peak_oversteer_rate"] = peak_os_rate;
+                details["peak_yaw_rate"] = peak_yaw;
+                if (fl_ptr) {
+                    details["peak_front_slip_deg"] = peak_front;
+                    details["peak_rear_slip_deg"] = peak_rear;
+                }
+                err["details"] = details;
+
+                populate_common_metrics(sim, lap, err, s_i, e_i);
+                results.push_back(err);
+            };
+
+            for (int i = 0; i < size; ++i) {
+                while (w + 1 < i && (t_ptr[i] - t_ptr[w + 1]) >= 80) {
+                    w++;
+                }
+
+                if (s_ptr[i] < 50.0f) {
+                    if (in_os) {
+                        push_oversteer(start_idx, i - 1);
+                        in_os = false;
+                    }
+                    continue;
+                }
+
+                float os = -us_ptr[i];
+                float prev_os = -us_ptr[w];
+                float dt_s = (t_ptr[i] - t_ptr[w]) / 1000.0f;
+                float os_rate = (dt_s >= 0.04f) ? (os - prev_os) / dt_s : 0.0f;
+                float abs_yaw = std::abs(y_ptr[i]);
+
+                if (!in_os) {
+                    if (os > 2.0f) {
+                        in_os = true;
+                        start_idx = i;
+                        peak_os = os;
+                        peak_os_rate = std::max(0.0f, os_rate);
+                        peak_yaw = abs_yaw;
+                        if (fl_ptr) {
+                            peak_front = (std::abs(fl_ptr[i]) + std::abs(fr_ptr[i])) * 0.5f;
+                            peak_rear = (std::abs(rl_ptr[i]) + std::abs(rr_ptr[i])) * 0.5f;
+                        }
+                    }
+                } else {
+                    if (os > peak_os) {
+                        peak_os = os;
+                        if (fl_ptr) {
+                            peak_front = (std::abs(fl_ptr[i]) + std::abs(fr_ptr[i])) * 0.5f;
+                            peak_rear = (std::abs(rl_ptr[i]) + std::abs(rr_ptr[i])) * 0.5f;
+                        }
+                    }
+                    if (os_rate > peak_os_rate) peak_os_rate = os_rate;
+                    if (abs_yaw > peak_yaw) peak_yaw = abs_yaw;
+
+                    if (os < 1.0f) {
+                        push_oversteer(start_idx, i);
+                        in_os = false;
+                    }
+                }
+            }
+
+            if (in_os) {
+                push_oversteer(start_idx, size - 1);
+            }
+            return results;
+        }
+    }
+
+    // fallback without slip angle
+    String steer_ch = sim->get_channel_name("steer_angle");
+    if (!lap.has(steer_ch)) {
+        return results;
+    }
+
+    PackedFloat32Array steer_data = lap[steer_ch];
+    if (size != steer_data.size()) {
+        return results;
+    }
+
+    const float* st_ptr = steer_data.ptr();
 
     // snap oversteer / jerk analysis
     bool in_snap = false;
