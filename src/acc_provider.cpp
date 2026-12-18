@@ -500,7 +500,12 @@ Dictionary ACCProvider::_lap_to_dict(const ACC_LapDataChannels& c) {
     d["mz_FL"] = to_float_array(c.mz_FL); d["mz_FR"] = to_float_array(c.mz_FR); d["mz_RL"] = to_float_array(c.mz_RL); d["mz_RR"] = to_float_array(c.mz_RR);
     d["fx_FL"] = to_float_array(c.fx_FL); d["fx_FR"] = to_float_array(c.fx_FR); d["fx_RL"] = to_float_array(c.fx_RL); d["fx_RR"] = to_float_array(c.fx_RR);
     d["fy_FL"] = to_float_array(c.fy_FL); d["fy_FR"] = to_float_array(c.fy_FR); d["fy_RL"] = to_float_array(c.fy_RL); d["fy_RR"] = to_float_array(c.fy_RR);
-    d["slipRatio_FL"] = to_float_array(c.slipRatio_FL); d["slipRatio_FR"] = to_float_array(c.slipRatio_FR); d["slipRatio_RL"] = to_float_array(c.slipRatio_RL); d["slipRatio_RR"] = to_float_array(c.slipRatio_RR);
+    PackedFloat32Array sr_fl = to_float_array(c.slipRatio_FL);
+    PackedFloat32Array sr_fr = to_float_array(c.slipRatio_FR);
+    PackedFloat32Array sr_rl = to_float_array(c.slipRatio_RL);
+    PackedFloat32Array sr_rr = to_float_array(c.slipRatio_RR);
+    d["slipRatio_FL"] = sr_fl; d["slipRatio_FR"] = sr_fr; d["slipRatio_RL"] = sr_rl; d["slipRatio_RR"] = sr_rr;
+    d["peakSlipRatio"] = calc_peak_slip_ratio(sr_fl, sr_fr, sr_rl, sr_rr, c.speedKmh);
     PackedFloat32Array slip_fl = to_float_array(c.slipAngle_FL);
     PackedFloat32Array slip_fr = to_float_array(c.slipAngle_FR);
     PackedFloat32Array slip_rl = to_float_array(c.slipAngle_RL);
@@ -711,6 +716,7 @@ String ACCProvider::get_internal_channel_name(const String& standard_name) {
     if (standard_name == "local_angular_vel_z") return "localAngularVel_z";
     if (standard_name == "chassis_slip_angle") return "chassisSlipAngle";
     if (standard_name == "understeer_angle") return "understeerAngle";
+    if (standard_name == "peak_slip_ratio") return "peakSlipRatio";
     
     if (standard_name == "heading") return "heading";
     if (standard_name == "pitch") return "pitch";

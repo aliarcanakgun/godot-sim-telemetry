@@ -55,7 +55,9 @@ enum DrivingMistakeType {
     MISTAKE_UNDERSTEER = 13,
     MISTAKE_HEAVY_UNDERSTEER = 14,
     MISTAKE_LATE_DRS = 15,
-    MISTAKE_MISSED_DRS = 16
+    MISTAKE_MISSED_DRS = 16,
+    MISTAKE_WHEEL_LOCKUP = 17,
+    MISTAKE_WHEELSPIN = 18
 };
 
 enum CompressionMethod {

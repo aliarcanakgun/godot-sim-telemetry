@@ -468,6 +468,18 @@ Dictionary ACProvider::_lap_to_dict(const AC_LapDataChannels& c) {
     d["slipAngle_RR"] = slip_rr;
     d["chassisSlipAngle"] = calc_chassis_slip_angle(c.localVelocity_x, c.localVelocity_z);
     d["understeerAngle"] = calc_understeer_angle(slip_fl, slip_fr, slip_rl, slip_rr, c.speedKmh, balance_smooth_win);
+
+    const float* radii = loaded_session_static_data.tyreRadius;
+    if (radii[0] <= 0.05f && dataStatic) radii = dataStatic->tyreRadius;
+    PackedFloat32Array sr_fl = calc_tyre_slip_ratio(c.wheelAngularSpeed_fl, c.localVelocity_z, c.wheelLoad_fl, radii[0]);
+    PackedFloat32Array sr_fr = calc_tyre_slip_ratio(c.wheelAngularSpeed_fr, c.localVelocity_z, c.wheelLoad_fr, radii[1]);
+    PackedFloat32Array sr_rl = calc_tyre_slip_ratio(c.wheelAngularSpeed_rl, c.localVelocity_z, c.wheelLoad_rl, radii[2]);
+    PackedFloat32Array sr_rr = calc_tyre_slip_ratio(c.wheelAngularSpeed_rr, c.localVelocity_z, c.wheelLoad_rr, radii[3]);
+    d["slipRatio_FL"] = sr_fl;
+    d["slipRatio_FR"] = sr_fr;
+    d["slipRatio_RL"] = sr_rl;
+    d["slipRatio_RR"] = sr_rr;
+    d["peakSlipRatio"] = calc_peak_slip_ratio(sr_fl, sr_fr, sr_rl, sr_rr, c.speedKmh);
     
     d["carDamage_0"] = to_float_array(c.carDamage_0);
     d["carDamage_1"] = to_float_array(c.carDamage_1);
@@ -616,10 +628,15 @@ String ACProvider::get_internal_channel_name(const String& standard_name) {
     if (standard_name == "local_angular_vel_z") return "localAngularVel_z";
     if (standard_name == "chassis_slip_angle") return "chassisSlipAngle";
     if (standard_name == "understeer_angle") return "understeerAngle";
+    if (standard_name == "peak_slip_ratio") return "peakSlipRatio";
     if (standard_name == "slip_angle_fl") return "slipAngle_FL";
     if (standard_name == "slip_angle_fr") return "slipAngle_FR";
     if (standard_name == "slip_angle_rl") return "slipAngle_RL";
     if (standard_name == "slip_angle_rr") return "slipAngle_RR";
+    if (standard_name == "slip_ratio_fl") return "slipRatio_FL";
+    if (standard_name == "slip_ratio_fr") return "slipRatio_FR";
+    if (standard_name == "slip_ratio_rl") return "slipRatio_RL";
+    if (standard_name == "slip_ratio_rr") return "slipRatio_RR";
     
     if (standard_name == "heading") return "heading";
     if (standard_name == "pitch") return "pitch";

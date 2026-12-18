@@ -31,6 +31,8 @@ godot::Array DrivingAnalyzer::analyze_lap(SimTelemetryManager* sim, const godot:
     append_results(check_understeer(sim, lap));
     append_results(check_loss_of_control(sim, lap));
     append_results(check_drs_usage(sim, lap));
+    append_results(check_wheel_lockup(sim, lap));
+    append_results(check_wheelspin(sim, lap));
 
     std::vector<godot::Dictionary> error_vec;
     for (int i = 0; i < errors.size(); ++i) {
@@ -1688,6 +1690,230 @@ godot::Array DrivingAnalyzer::check_drs_usage(SimTelemetryManager* sim, const go
 
     if (in_zone && !activated) {
         push_missed(size - 1);
+    }
+
+    return results;
+}
+
+godot::Array DrivingAnalyzer::check_wheel_lockup(SimTelemetryManager* sim, const godot::Dictionary& lap) {
+    godot::Array results;
+
+    String time_ch = sim->get_channel_name("i_current_time");
+    String pos_ch = sim->get_channel_name("normalized_car_position");
+    String speed_ch = sim->get_channel_name("speed");
+    String brake_ch = sim->get_channel_name("brake");
+    String fl_ch = sim->get_channel_name("slip_ratio_fl");
+    String fr_ch = sim->get_channel_name("slip_ratio_fr");
+    String rl_ch = sim->get_channel_name("slip_ratio_rl");
+    String rr_ch = sim->get_channel_name("slip_ratio_rr");
+
+    if (!lap.has(time_ch) || !lap.has(pos_ch) || !lap.has(speed_ch) || !lap.has(brake_ch) ||
+        !lap.has(fl_ch) || !lap.has(fr_ch) || !lap.has(rl_ch) || !lap.has(rr_ch)) {
+        return results;
+    }
+
+    PackedInt32Array time_data = lap[time_ch];
+    PackedFloat32Array pos_data = lap[pos_ch];
+    PackedFloat32Array speed_data = lap[speed_ch];
+    PackedFloat32Array brake_data = lap[brake_ch];
+    PackedFloat32Array fl_data = lap[fl_ch];
+    PackedFloat32Array fr_data = lap[fr_ch];
+    PackedFloat32Array rl_data = lap[rl_ch];
+    PackedFloat32Array rr_data = lap[rr_ch];
+
+    int size = time_data.size();
+    if (size == 0 || size != pos_data.size() || size != speed_data.size() || size != brake_data.size() ||
+        size != fl_data.size() || size != fr_data.size() || size != rl_data.size() || size != rr_data.size()) {
+        return results;
+    }
+
+    const int32_t* t_ptr = time_data.ptr();
+    const float* p_ptr = pos_data.ptr();
+    const float* s_ptr = speed_data.ptr();
+    const float* b_ptr = brake_data.ptr();
+    const float* sr[4] = {fl_data.ptr(), fr_data.ptr(), rl_data.ptr(), rr_data.ptr()};
+
+    bool in_lock = false;
+    int start_idx = -1;
+    float peak_lock_pct = 0.0f;
+    float peak_brake = 0.0f;
+    int worst_wheel = 0;
+
+    auto push_lockup = [&](int s_i, int e_i) {
+        int dur = t_ptr[e_i] - t_ptr[s_i];
+        if (dur < 150) return;
+
+        godot::Dictionary err;
+        err["type"] = MISTAKE_WHEEL_LOCKUP;
+        err["start_pos"] = p_ptr[s_i];
+        err["end_pos"] = p_ptr[e_i];
+        err["score"] = peak_lock_pct;
+
+        godot::Dictionary details;
+        details["peak_lockup_pct"] = peak_lock_pct;
+        details["worst_wheel"] = worst_wheel;
+        details["peak_brake_pct"] = peak_brake;
+        err["details"] = details;
+
+        populate_common_metrics(sim, lap, err, s_i, e_i);
+        results.push_back(err);
+    };
+
+    for (int i = 0; i < size; ++i) {
+        if (s_ptr[i] < 40.0f || b_ptr[i] < 10.0f) {
+            if (in_lock) {
+                push_lockup(start_idx, i - 1);
+                in_lock = false;
+            }
+            continue;
+        }
+
+        float min_sr = sr[0][i];
+        int wheel_idx = 0;
+        for (int w = 1; w < 4; ++w) {
+            if (sr[w][i] < min_sr) {
+                min_sr = sr[w][i];
+                wheel_idx = w;
+            }
+        }
+
+        if (!in_lock) {
+            if (min_sr < -0.25f) {
+                in_lock = true;
+                start_idx = i;
+                peak_lock_pct = std::min(100.0f, std::abs(min_sr) * 100.0f);
+                peak_brake = b_ptr[i];
+                worst_wheel = wheel_idx;
+            }
+        } else {
+            float lock_pct = std::min(100.0f, std::abs(min_sr) * 100.0f);
+            if (lock_pct > peak_lock_pct) {
+                peak_lock_pct = lock_pct;
+                worst_wheel = wheel_idx;
+            }
+            if (b_ptr[i] > peak_brake) peak_brake = b_ptr[i];
+
+            if (min_sr > -0.15f) {
+                push_lockup(start_idx, i);
+                in_lock = false;
+            }
+        }
+    }
+
+    if (in_lock) {
+        push_lockup(start_idx, size - 1);
+    }
+
+    return results;
+}
+
+godot::Array DrivingAnalyzer::check_wheelspin(SimTelemetryManager* sim, const godot::Dictionary& lap) {
+    godot::Array results;
+
+    String time_ch = sim->get_channel_name("i_current_time");
+    String pos_ch = sim->get_channel_name("normalized_car_position");
+    String speed_ch = sim->get_channel_name("speed");
+    String gas_ch = sim->get_channel_name("throttle");
+    String fl_ch = sim->get_channel_name("slip_ratio_fl");
+    String fr_ch = sim->get_channel_name("slip_ratio_fr");
+    String rl_ch = sim->get_channel_name("slip_ratio_rl");
+    String rr_ch = sim->get_channel_name("slip_ratio_rr");
+
+    if (!lap.has(time_ch) || !lap.has(pos_ch) || !lap.has(speed_ch) || !lap.has(gas_ch) ||
+        !lap.has(fl_ch) || !lap.has(fr_ch) || !lap.has(rl_ch) || !lap.has(rr_ch)) {
+        return results;
+    }
+
+    PackedInt32Array time_data = lap[time_ch];
+    PackedFloat32Array pos_data = lap[pos_ch];
+    PackedFloat32Array speed_data = lap[speed_ch];
+    PackedFloat32Array gas_data = lap[gas_ch];
+    PackedFloat32Array fl_data = lap[fl_ch];
+    PackedFloat32Array fr_data = lap[fr_ch];
+    PackedFloat32Array rl_data = lap[rl_ch];
+    PackedFloat32Array rr_data = lap[rr_ch];
+
+    int size = time_data.size();
+    if (size == 0 || size != pos_data.size() || size != speed_data.size() || size != gas_data.size() ||
+        size != fl_data.size() || size != fr_data.size() || size != rl_data.size() || size != rr_data.size()) {
+        return results;
+    }
+
+    const int32_t* t_ptr = time_data.ptr();
+    const float* p_ptr = pos_data.ptr();
+    const float* s_ptr = speed_data.ptr();
+    const float* g_ptr = gas_data.ptr();
+    const float* sr[4] = {fl_data.ptr(), fr_data.ptr(), rl_data.ptr(), rr_data.ptr()};
+
+    bool in_spin = false;
+    int start_idx = -1;
+    float peak_spin_pct = 0.0f;
+    float peak_gas = 0.0f;
+    int worst_wheel = 0;
+
+    auto push_wheelspin = [&](int s_i, int e_i) {
+        int dur = t_ptr[e_i] - t_ptr[s_i];
+        if (dur < 200) return;
+
+        godot::Dictionary err;
+        err["type"] = MISTAKE_WHEELSPIN;
+        err["start_pos"] = p_ptr[s_i];
+        err["end_pos"] = p_ptr[e_i];
+        err["score"] = peak_spin_pct;
+
+        godot::Dictionary details;
+        details["peak_wheelspin_pct"] = peak_spin_pct;
+        details["worst_wheel"] = worst_wheel;
+        details["peak_throttle_pct"] = peak_gas;
+        err["details"] = details;
+
+        populate_common_metrics(sim, lap, err, s_i, e_i);
+        results.push_back(err);
+    };
+
+    for (int i = 0; i < size; ++i) {
+        if (s_ptr[i] < 30.0f || g_ptr[i] < 20.0f) {
+            if (in_spin) {
+                push_wheelspin(start_idx, i - 1);
+                in_spin = false;
+            }
+            continue;
+        }
+
+        float max_sr = sr[0][i];
+        int wheel_idx = 0;
+        for (int w = 1; w < 4; ++w) {
+            if (sr[w][i] > max_sr) {
+                max_sr = sr[w][i];
+                wheel_idx = w;
+            }
+        }
+
+        if (!in_spin) {
+            if (max_sr > 0.25f) {
+                in_spin = true;
+                start_idx = i;
+                peak_spin_pct = std::min(100.0f, max_sr * 100.0f);
+                peak_gas = g_ptr[i];
+                worst_wheel = wheel_idx;
+            }
+        } else {
+            float spin_pct = std::min(100.0f, max_sr * 100.0f);
+            if (spin_pct > peak_spin_pct) {
+                peak_spin_pct = spin_pct;
+                worst_wheel = wheel_idx;
+            }
+            if (g_ptr[i] > peak_gas) peak_gas = g_ptr[i];
+
+            if (max_sr < 0.15f) {
+                push_wheelspin(start_idx, i);
+                in_spin = false;
+            }
+        }
+    }
+
+    if (in_spin) {
+        push_wheelspin(start_idx, size - 1);
     }
 
     return results;

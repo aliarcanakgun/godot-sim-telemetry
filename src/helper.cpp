@@ -263,3 +263,70 @@ PackedFloat32Array calc_understeer_angle(
     }
     return arr;
 }
+
+PackedFloat32Array calc_tyre_slip_ratio(
+    const std::vector<float>& wheel_rpm, const std::vector<float>& local_vel_z,
+    const std::vector<float>& wheel_load, float tyre_radius_m) {
+
+    PackedFloat32Array arr;
+    size_t n = std::min({wheel_rpm.size(), local_vel_z.size(), wheel_load.size()});
+    if (n == 0) return arr;
+
+    arr.resize(n);
+    float* ptr = arr.ptrw();
+    if (tyre_radius_m <= 0.05f) {
+        std::fill(ptr, ptr + n, 0.0f);
+        return arr;
+    }
+
+    constexpr float RPM_TO_RAD_S = 0.104719755f;
+    for (size_t i = 0; i < n; ++i) {
+        float vz = local_vel_z[i];
+        if (vz < 5.0f || wheel_load[i] <= 1.0f) {
+            ptr[i] = 0.0f;
+            continue;
+        }
+        float v_wheel = wheel_rpm[i] * RPM_TO_RAD_S * tyre_radius_m;
+        float denom = std::max(std::abs(v_wheel), vz);
+        ptr[i] = std::clamp((v_wheel - vz) / denom, -1.0f, 1.0f);
+    }
+
+    return arr;
+}
+
+PackedFloat32Array calc_peak_slip_ratio(
+    const PackedFloat32Array& sr_fl, const PackedFloat32Array& sr_fr,
+    const PackedFloat32Array& sr_rl, const PackedFloat32Array& sr_rr,
+    const std::vector<float>& speed_kmh) {
+
+    PackedFloat32Array arr;
+    size_t n = std::min({
+        (size_t)sr_fl.size(), (size_t)sr_fr.size(),
+        (size_t)sr_rl.size(), (size_t)sr_rr.size(),
+        speed_kmh.size()
+    });
+    if (n == 0) return arr;
+
+    arr.resize(n);
+    float* ptr = arr.ptrw();
+    const float* fl = sr_fl.ptr();
+    const float* fr = sr_fr.ptr();
+    const float* rl = sr_rl.ptr();
+    const float* rr = sr_rr.ptr();
+
+    // - lock-up, + wheelspin
+    for (size_t i = 0; i < n; ++i) {
+        if (speed_kmh[i] < 25.0f) {
+            ptr[i] = 0.0f;
+            continue;
+        }
+        float vals[4] = {fl[i], fr[i], rl[i], rr[i]};
+        float worst = vals[0];
+        for (int k = 1; k < 4; ++k) {
+            if (std::abs(vals[k]) > std::abs(worst)) worst = vals[k];
+        }
+        ptr[i] = std::clamp(worst, -1.0f, 1.0f);
+    }
+
+    return arr;
+}

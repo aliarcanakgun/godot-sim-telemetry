@@ -29,6 +29,13 @@ godot::PackedFloat32Array calc_understeer_angle(
     const godot::PackedFloat32Array& slip_fl, const godot::PackedFloat32Array& slip_fr,
     const godot::PackedFloat32Array& slip_rl, const godot::PackedFloat32Array& slip_rr,
     const std::vector<float>& speed_kmh, int smoothing_window);
+godot::PackedFloat32Array calc_tyre_slip_ratio(
+    const std::vector<float>& wheel_rpm, const std::vector<float>& local_vel_z,
+    const std::vector<float>& wheel_load, float tyre_radius_m);
+godot::PackedFloat32Array calc_peak_slip_ratio(
+    const godot::PackedFloat32Array& sr_fl, const godot::PackedFloat32Array& sr_fr,
+    const godot::PackedFloat32Array& sr_rl, const godot::PackedFloat32Array& sr_rr,
+    const std::vector<float>& speed_kmh);
 
 // helper functions to build arrays fast
 template<typename T>
