@@ -11,6 +11,7 @@
 #include <thread>
 #include <atomic>
 #include <mutex>
+#include <memory>
 #include <map>
 
 namespace godot {
@@ -33,7 +34,9 @@ private:
     // state
     bool is_connected_flag = false;
     std::atomic<bool> is_logging{false};
+    std::atomic<bool> save_to_disk{true};
     std::atomic<bool> game_disconnected{false};
+    std::atomic<int64_t> live_session_gen{0};
     
     int last_lap_count = 0;
     int last_physics_packet_id = -1;
@@ -42,7 +45,7 @@ private:
     String session_output_file_path = "";
 
     // data
-    std::vector<AC_LapDataChannels> sessions_data;
+    std::vector<std::shared_ptr<AC_LapDataChannels>> sessions_data;
     
     // loaded session state
     struct LapSummary {
@@ -88,6 +91,8 @@ private:
     AC_LapDataChannels cached_lap;
 
     std::function<void(godot::String)> auto_save_callback;
+    std::function<void(int)> live_lap_completed_callback;
+    std::function<void(int64_t)> live_session_reset_callback;
 
     String save_file_signature = "ACTL";
 
@@ -96,18 +101,29 @@ private:
     std::thread logging_thread;
     std::mutex data_mutex;
 
+    // cached summaries for immutable completed live laps
+    std::mutex live_summary_mutex;
+    int64_t live_summaries_gen = -1;
+    std::vector<LapSummary> live_lap_summaries;
+    Dictionary live_sector_positions_norm;
+    Dictionary live_sector_positions_m;
+
     CompressionMethod compression_method = COMPRESSION_ZSTD;
 
     void logging_loop();
     String _open_session_file(const String& file_path, TelemetryFile& infile, AC_SPageStatic& out_static, double& out_samples_per_meter, uint64_t& out_lap_count, std::vector<uint64_t>& out_lap_offsets, int64_t& out_timestamp);
     void _unwrap_lap_positions(AC_LapDataChannels& lap) const;
+    LapSummary _summarize_lap(const AC_LapDataChannels& lap, const AC_SPageStatic& stat, Dictionary& out_sec_norm, Dictionary& out_sec_m) const;
     bool _scan_session_summaries(const String& file_path, AC_SPageStatic& out_static, double& out_spm, uint64_t& out_lap_count, int64_t& out_timestamp, std::vector<LapSummary>& out_summaries, Dictionary& out_sec_norm, Dictionary& out_sec_m, double& out_total_driven, int& out_session_type);
     bool _ensure_summaries_loaded();
     Dictionary _build_session_metadata(const AC_SPageStatic& stat, uint64_t count, int session_type, const std::vector<LapSummary>& summaries, const Dictionary& sector_positions_norm, const Dictionary& sector_positions_m) const;
     Dictionary _static_to_dict(const AC_SPageStatic &s);
-    Dictionary _lap_to_dict(const AC_LapDataChannels& c);
+    Dictionary _lap_to_dict(const AC_LapDataChannels& c, const AC_SPageStatic& stat, double spm);
+    static bool _is_windowed_channel(const String& ch);
+    AC_LapDataChannels _copy_lap_slice(const AC_LapDataChannels& src, size_t start, size_t count, const std::vector<String>& channels) const;
+    Variant _extract_channel_slice(const AC_LapDataChannels& c, const String& ch, size_t emit_offset, size_t emit_count, const AC_SPageStatic& stat, double spm) const;
 
-    void _flush_sessions_to_disk(std::vector<AC_LapDataChannels> data_to_save, AC_SPageStatic static_data_copy, double save_spm, String path);
+    void _flush_sessions_to_disk(std::vector<std::shared_ptr<AC_LapDataChannels>> data_to_save, AC_SPageStatic static_data_copy, double save_spm, String path);
     String _get_session_suffix(int session_enum);
 
     void apply_math_conversions_in_place(AC_LapDataChannels& lap);
@@ -125,7 +141,9 @@ public:
     virtual int get_provider_status() const override;
     virtual void update() override;
     virtual void set_auto_save_callback(std::function<void(godot::String)> callback) override;
-    virtual godot::String start_capture(const godot::String& output_file_path) override;
+    virtual void set_live_lap_completed_callback(std::function<void(int)> callback) override;
+    virtual void set_live_session_reset_callback(std::function<void(int64_t)> callback) override;
+    virtual godot::String start_capture(const godot::String& output_file_path, bool save_to_disk = true) override;
     virtual godot::String stop_capture(const godot::String& output_file_path = "") override;
     virtual bool is_logging_active() const override;
 
@@ -141,6 +159,13 @@ public:
     virtual godot::Dictionary get_session_metadata_from_file(const godot::String& file_path) override;
     virtual godot::Dictionary get_live_static_data() override;
     virtual godot::Dictionary get_live_snapshot() override;
+    virtual godot::Dictionary get_live_frame() override;
+    virtual int64_t get_live_session_generation() const override { return live_session_gen.load(); }
+    virtual int get_live_lap_count() override;
+    virtual godot::Dictionary get_live_session_metadata() override;
+    virtual godot::Dictionary get_live_lap_stats(int lap_index) override;
+    virtual godot::Dictionary get_live_lap_data(int lap_index) override;
+    virtual godot::Dictionary get_live_lap_delta(int64_t expected_gen, int expected_lap_index, int from_index, const godot::PackedStringArray& channels) override;
     virtual godot::Dictionary get_lap_data(int lap_index) override;
     
     virtual int get_loaded_session_lap_count() override { return loaded_session_lap_count; }

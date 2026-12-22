@@ -9,6 +9,7 @@
 #include <godot_cpp/variant/packed_vector3_array.hpp>
 #include <godot_cpp/variant/vector3.hpp>
 #include <godot_cpp/variant/array.hpp>
+#include <godot_cpp/variant/dictionary.hpp>
 #include <vector>
 #include <array>
 #include <windows.h>
@@ -17,6 +18,10 @@ godot::String win_error_string(DWORD err);
 godot::String wchar_to_gdstring(const wchar_t* wstr, size_t len);
 
 void smooth_float_array(godot::PackedFloat32Array& arr, int window_size = 15);
+godot::Dictionary calc_lap_time_delta_arrays(
+    const godot::PackedFloat32Array& target_pos, const godot::PackedFloat32Array& target_time,
+    const godot::PackedFloat32Array& current_pos, const godot::PackedFloat32Array& current_time,
+    double session_spm, const godot::PackedFloat32Array& reference_positions = godot::PackedFloat32Array());
 godot::PackedFloat32Array calc_derivative(const std::vector<float>& values, const std::vector<int32_t>& time_ms, int smoothing_window, float multiplier = 1.0f);
 godot::PackedFloat32Array calc_chassis_slip_angle(const std::vector<float>& local_vel_x, const std::vector<float>& local_vel_z);
 godot::PackedFloat32Array calc_tyre_slip_angle(
@@ -162,4 +167,64 @@ inline godot::PackedFloat32Array to_float_array_mm(const std::vector<T>& vec) {
         ptr[i] = static_cast<float>(vec[i]) * 1000.0f;
     }
     return arr;
+}
+
+template<typename T>
+inline godot::PackedFloat32Array to_float_array_slice(const std::vector<T>& vec, size_t start, size_t count, float multiplier = 1.0f, float offset = 0.0f) {
+    godot::PackedFloat32Array arr;
+    if (start >= vec.size() || count == 0) return arr;
+    size_t n = (start + count <= vec.size()) ? count : (vec.size() - start);
+    arr.resize(n);
+    float* ptr = arr.ptrw();
+    for (size_t i = 0; i < n; ++i) {
+        ptr[i] = static_cast<float>(vec[start + i]) * multiplier + offset;
+    }
+    return arr;
+}
+
+template<typename T>
+inline godot::PackedInt32Array to_int_array_slice(const std::vector<T>& vec, size_t start, size_t count, int offset = 0) {
+    godot::PackedInt32Array arr;
+    if (start >= vec.size() || count == 0) return arr;
+    size_t n = (start + count <= vec.size()) ? count : (vec.size() - start);
+    arr.resize(n);
+    int32_t* ptr = arr.ptrw();
+    for (size_t i = 0; i < n; ++i) {
+        ptr[i] = static_cast<int32_t>(vec[start + i]) + offset;
+    }
+    return arr;
+}
+
+template<size_t N>
+inline godot::PackedStringArray to_string_array_slice(const std::vector<std::array<wchar_t, N>>& vec, size_t start, size_t count) {
+    godot::PackedStringArray arr;
+    if (start >= vec.size() || count == 0) return arr;
+    size_t n = (start + count <= vec.size()) ? count : (vec.size() - start);
+    arr.resize(n);
+    godot::String* ptr = arr.ptrw();
+    for (size_t i = 0; i < n; ++i) {
+        ptr[i] = godot::String(vec[start + i].data());
+    }
+    return arr;
+}
+
+template<typename T>
+inline std::vector<T> copy_vec_slice(const std::vector<T>& vec, size_t start, size_t count) {
+    if (start >= vec.size() || count == 0) return {};
+    size_t end = (start + count <= vec.size()) ? (start + count) : vec.size();
+    return std::vector<T>(vec.begin() + start, vec.begin() + end);
+}
+
+inline godot::PackedFloat32Array trim_float_head(const godot::PackedFloat32Array& src, int trim) {
+    if (trim <= 0) return src;
+    int n = src.size();
+    if (trim >= n) return godot::PackedFloat32Array();
+    godot::PackedFloat32Array out;
+    out.resize(n - trim);
+    const float* r = src.ptr();
+    float* w = out.ptrw();
+    for (int i = trim; i < n; ++i) {
+        w[i - trim] = r[i];
+    }
+    return out;
 }

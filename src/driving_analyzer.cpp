@@ -10,9 +10,29 @@
 
 namespace godot {
 
-godot::Array DrivingAnalyzer::analyze_lap(SimTelemetryManager* sim, const godot::Dictionary& lap, const godot::Dictionary& reference_lap) {
+godot::String DrivingAnalyzer::_ch(const godot::String& standard_name) const {
+    return is_live ? sim->get_live_channel_name(standard_name) : sim->get_channel_name(standard_name);
+}
+
+godot::Dictionary DrivingAnalyzer::_static_data() const {
+    return is_live ? sim->get_live_static_data() : sim->get_loaded_session_static_data();
+}
+
+double DrivingAnalyzer::_spm() const {
+    if (is_live) return sim->get_samples_per_meter();
+    double spm = sim->get_loaded_session_samples_per_meter();
+    return spm > 0.0 ? spm : sim->get_samples_per_meter();
+}
+
+bool DrivingAnalyzer::_supports_drs() const {
+    return is_live ? sim->live_supports_drs() : sim->supports_drs();
+}
+
+godot::Array DrivingAnalyzer::analyze_lap(SimTelemetryManager* sim, const godot::Dictionary& lap, const godot::Dictionary& reference_lap, bool is_live, bool is_in_progress) {
     godot::Array errors;
     if (!sim || lap.is_empty()) return errors;
+
+    DrivingAnalyzer ctx(sim, is_live);
     
     auto append_results = [&errors](const godot::Array& arr) {
         for (int i = 0; i < arr.size(); ++i) {
@@ -20,19 +40,19 @@ godot::Array DrivingAnalyzer::analyze_lap(SimTelemetryManager* sim, const godot:
         }
     };
 
-    append_results(check_coasting(sim, lap, reference_lap));
-    append_results(check_abs_abuse(sim, lap));
-    append_results(check_trail_braking(sim, lap));
-    append_results(check_shift_duration_and_downshift(sim, lap));
-    append_results(check_over_slowing(sim, lap, reference_lap));
-    append_results(check_snap_oversteer(sim, lap));
-    append_results(check_throttle_flutter(sim, lap));
-    append_results(check_pedal_overlap(sim, lap));
-    append_results(check_understeer(sim, lap));
-    append_results(check_loss_of_control(sim, lap));
-    append_results(check_drs_usage(sim, lap));
-    append_results(check_wheel_lockup(sim, lap));
-    append_results(check_wheelspin(sim, lap));
+    append_results(ctx.check_coasting(lap, reference_lap));
+    append_results(ctx.check_abs_abuse(lap));
+    append_results(ctx.check_trail_braking(lap));
+    append_results(ctx.check_shift_duration_and_downshift(lap));
+    append_results(ctx.check_over_slowing(lap, reference_lap));
+    append_results(ctx.check_snap_oversteer(lap));
+    append_results(ctx.check_throttle_flutter(lap));
+    append_results(ctx.check_pedal_overlap(lap));
+    append_results(ctx.check_understeer(lap));
+    append_results(ctx.check_loss_of_control(lap));
+    append_results(ctx.check_drs_usage(lap));
+    append_results(ctx.check_wheel_lockup(lap));
+    append_results(ctx.check_wheelspin(lap));
 
     std::vector<godot::Dictionary> error_vec;
     for (int i = 0; i < errors.size(); ++i) {
@@ -111,8 +131,22 @@ godot::Array DrivingAnalyzer::analyze_lap(SimTelemetryManager* sim, const godot:
         }
     }
     
+    int total_samples = 0;
+    if (is_in_progress) {
+        String pos_ch = ctx._ch("normalized_car_position");
+        if (lap.has(pos_ch)) {
+            PackedFloat32Array pos_arr = lap[pos_ch];
+            total_samples = pos_arr.size();
+        }
+    }
+
     godot::Array ret;
     for (const auto& err : final_errors) {
+        if (is_in_progress && total_samples > 0 && err.has("end_idx")) {
+            if ((int)err["end_idx"] >= total_samples - 2) {
+                continue;
+            }
+        }
         ret.push_back(err);
     }
 
@@ -125,8 +159,8 @@ godot::Array DrivingAnalyzer::analyze_lap(SimTelemetryManager* sim, const godot:
     return ret;
 }
 
-void DrivingAnalyzer::populate_common_metrics(SimTelemetryManager* sim, const godot::Dictionary& lap, godot::Dictionary& err, int start_idx, int end_idx) {
-    String pos_ch = sim->get_channel_name("normalized_car_position");
+void DrivingAnalyzer::populate_common_metrics(const godot::Dictionary& lap, godot::Dictionary& err, int start_idx, int end_idx) {
+    String pos_ch = _ch("normalized_car_position");
     if (!lap.has(pos_ch)) return;
     PackedFloat32Array pos_data = lap[pos_ch];
     int n = pos_data.size();
@@ -134,13 +168,15 @@ void DrivingAnalyzer::populate_common_metrics(SimTelemetryManager* sim, const go
 
     start_idx = std::clamp(start_idx, 0, n - 1);
     end_idx = std::clamp(end_idx, start_idx, n - 1);
+    err["start_idx"] = start_idx;
+    err["end_idx"] = end_idx;
     bool is_point = (float)err["end_pos"] < 0.0f;
 
     if (!err.has("duration_ms")) {
         if (is_point) {
             err["duration_ms"] = 0;
         } else {
-            String time_ch = sim->get_channel_name("i_current_time");
+            String time_ch = _ch("i_current_time");
             if (lap.has(time_ch)) {
                 PackedInt32Array time_data = lap[time_ch];
                 if (time_data.size() == n) {
@@ -151,7 +187,7 @@ void DrivingAnalyzer::populate_common_metrics(SimTelemetryManager* sim, const go
         }
     }
 
-    godot::Dictionary static_data = sim->get_loaded_session_static_data();
+    godot::Dictionary static_data = _static_data();
     float track_length = static_data.has("track_length") ? (float)static_data["track_length"] : 0.0f;
     if (!is_point && track_length > 0.0f) {
         float d_norm = (float)err["end_pos"] - (float)err["start_pos"];
@@ -160,7 +196,7 @@ void DrivingAnalyzer::populate_common_metrics(SimTelemetryManager* sim, const go
         err["distance_m"] = d_norm * track_length;
     }
 
-    String speed_ch = sim->get_channel_name("speed");
+    String speed_ch = _ch("speed");
     if (lap.has(speed_ch)) {
         PackedFloat32Array speed_data = lap[speed_ch];
         if (speed_data.size() == n) {
@@ -181,8 +217,7 @@ void DrivingAnalyzer::populate_common_metrics(SimTelemetryManager* sim, const go
             int d_start = start_idx;
             int d_end = end_idx;
             if (is_point) {
-                double spm = sim->get_loaded_session_samples_per_meter();
-                if (spm <= 0.0) spm = sim->get_samples_per_meter();
+                double spm = _spm();
                 spm = std::max(0.1, spm);
                 int type = err["type"];
                 int pre_m = (type == MISTAKE_OVER_SLOWING) ? 15 : 10;
@@ -202,13 +237,13 @@ void DrivingAnalyzer::populate_common_metrics(SimTelemetryManager* sim, const go
     }
 }
 
-godot::Array DrivingAnalyzer::check_pedal_overlap(SimTelemetryManager* sim, const godot::Dictionary& lap) {
+godot::Array DrivingAnalyzer::check_pedal_overlap(const godot::Dictionary& lap) {
     godot::Array results;
     
-    String time_ch = sim->get_channel_name("i_current_time");
-    String gas_ch = sim->get_channel_name("throttle");
-    String brake_ch = sim->get_channel_name("brake");
-    String pos_ch = sim->get_channel_name("normalized_car_position"); // spline position
+    String time_ch = _ch("i_current_time");
+    String gas_ch = _ch("throttle");
+    String brake_ch = _ch("brake");
+    String pos_ch = _ch("normalized_car_position"); // spline position
 
     if (!lap.has(time_ch) || !lap.has(gas_ch) || !lap.has(brake_ch) || !lap.has(pos_ch)) {
         return results;
@@ -257,7 +292,7 @@ godot::Array DrivingAnalyzer::check_pedal_overlap(SimTelemetryManager* sim, cons
             }
             err["details"] = details;
 
-            populate_common_metrics(sim, lap, err, overlap_start_idx, end_idx);
+            populate_common_metrics(lap, err, overlap_start_idx, end_idx);
             results.push_back(err);
         }
     };
@@ -307,14 +342,14 @@ godot::Array DrivingAnalyzer::check_pedal_overlap(SimTelemetryManager* sim, cons
     return results;
 }
 
-godot::Array DrivingAnalyzer::check_coasting(SimTelemetryManager* sim, const godot::Dictionary& lap, const godot::Dictionary& reference_lap) {
+godot::Array DrivingAnalyzer::check_coasting(const godot::Dictionary& lap, const godot::Dictionary& reference_lap) {
     godot::Array results;
     
-    String time_ch = sim->get_channel_name("i_current_time");
-    String gas_ch = sim->get_channel_name("throttle");
-    String brake_ch = sim->get_channel_name("brake");
-    String speed_ch = sim->get_channel_name("speed");
-    String pos_ch = sim->get_channel_name("normalized_car_position");
+    String time_ch = _ch("i_current_time");
+    String gas_ch = _ch("throttle");
+    String brake_ch = _ch("brake");
+    String speed_ch = _ch("speed");
+    String pos_ch = _ch("normalized_car_position");
 
     if (!lap.has(time_ch) || !lap.has(gas_ch) || !lap.has(brake_ch) || !lap.has(speed_ch) || !lap.has(pos_ch)) {
         return results;
@@ -355,7 +390,7 @@ godot::Array DrivingAnalyzer::check_coasting(SimTelemetryManager* sim, const god
             details["speed_drop_kmh"] = std::max(0.0f, s_ptr[coasting_start_idx] - s_ptr[end_idx]);
             err["details"] = details;
 
-            populate_common_metrics(sim, lap, err, coasting_start_idx, end_idx);
+            populate_common_metrics(lap, err, coasting_start_idx, end_idx);
             results.push_back(err);
         }
     };
@@ -391,13 +426,13 @@ godot::Array DrivingAnalyzer::check_coasting(SimTelemetryManager* sim, const god
     return results;
 }
 
-godot::Array DrivingAnalyzer::check_abs_abuse(SimTelemetryManager* sim, const godot::Dictionary& lap) {
+godot::Array DrivingAnalyzer::check_abs_abuse(const godot::Dictionary& lap) {
     godot::Array results;
     
-    String time_ch = sim->get_channel_name("i_current_time");
-    String brake_ch = sim->get_channel_name("brake");
-    String abs_ch = sim->get_channel_name("abs");
-    String pos_ch = sim->get_channel_name("normalized_car_position");
+    String time_ch = _ch("i_current_time");
+    String brake_ch = _ch("brake");
+    String abs_ch = _ch("abs");
+    String pos_ch = _ch("normalized_car_position");
 
     if (!lap.has(time_ch) || !lap.has(brake_ch) || !lap.has(abs_ch) || !lap.has(pos_ch)) {
         return results;
@@ -447,7 +482,7 @@ godot::Array DrivingAnalyzer::check_abs_abuse(SimTelemetryManager* sim, const go
                 }
                 err["details"] = details;
 
-                populate_common_metrics(sim, lap, err, braking_start_idx, end_idx);
+                populate_common_metrics(lap, err, braking_start_idx, end_idx);
                 results.push_back(err);
             }
         }
@@ -501,12 +536,12 @@ godot::Array DrivingAnalyzer::check_abs_abuse(SimTelemetryManager* sim, const go
     return results;
 }
 
-godot::Array DrivingAnalyzer::check_trail_braking(SimTelemetryManager* sim, const godot::Dictionary& lap) {
+godot::Array DrivingAnalyzer::check_trail_braking(const godot::Dictionary& lap) {
     godot::Array results;
     
-    String time_ch = sim->get_channel_name("i_current_time");
-    String brake_ch = sim->get_channel_name("brake");
-    String pos_ch = sim->get_channel_name("normalized_car_position");
+    String time_ch = _ch("i_current_time");
+    String brake_ch = _ch("brake");
+    String pos_ch = _ch("normalized_car_position");
 
     if (!lap.has(time_ch) || !lap.has(brake_ch) || !lap.has(pos_ch)) {
         return results;
@@ -597,7 +632,7 @@ godot::Array DrivingAnalyzer::check_trail_braking(SimTelemetryManager* sim, cons
                 details["release_duration_ms"] = std::max(0, t_ptr[end_idx] - t_ptr[release_start_idx]);
                 err["details"] = details;
 
-                populate_common_metrics(sim, lap, err, release_start_idx, end_idx);
+                populate_common_metrics(lap, err, release_start_idx, end_idx);
                 results.push_back(err);
             }
         }
@@ -625,14 +660,14 @@ godot::Array DrivingAnalyzer::check_trail_braking(SimTelemetryManager* sim, cons
     return results;
 }
 
-godot::Array DrivingAnalyzer::check_shift_duration_and_downshift(SimTelemetryManager* sim, const godot::Dictionary& lap) {
+godot::Array DrivingAnalyzer::check_shift_duration_and_downshift(const godot::Dictionary& lap) {
     godot::Array results;
     
-    String time_ch = sim->get_channel_name("i_current_time");
-    String gear_ch = sim->get_channel_name("gear");
-    String rpm_ch = sim->get_channel_name("rpm");
-    String speed_ch = sim->get_channel_name("speed");
-    String pos_ch = sim->get_channel_name("normalized_car_position");
+    String time_ch = _ch("i_current_time");
+    String gear_ch = _ch("gear");
+    String rpm_ch = _ch("rpm");
+    String speed_ch = _ch("speed");
+    String pos_ch = _ch("normalized_car_position");
 
     if (!lap.has(time_ch) || !lap.has(gear_ch) || !lap.has(rpm_ch) || !lap.has(speed_ch) || !lap.has(pos_ch)) {
         return results;
@@ -655,7 +690,7 @@ godot::Array DrivingAnalyzer::check_shift_duration_and_downshift(SimTelemetryMan
     const float* s_ptr = speed_data.ptr();
     const float* p_ptr = pos_data.ptr();
 
-    godot::Dictionary static_data = sim->get_loaded_session_static_data();
+    godot::Dictionary static_data = _static_data();
     float max_rpm = 8000.0f; // fallback
     if (static_data.has("max_rpm")) max_rpm = static_data["max_rpm"];
 
@@ -678,7 +713,7 @@ godot::Array DrivingAnalyzer::check_shift_duration_and_downshift(SimTelemetryMan
             details["to_gear"] = g_ptr[end_idx];
             err["details"] = details;
 
-            populate_common_metrics(sim, lap, err, neutral_start_idx, end_idx);
+            populate_common_metrics(lap, err, neutral_start_idx, end_idx);
             results.push_back(err);
         }
     };
@@ -727,7 +762,7 @@ godot::Array DrivingAnalyzer::check_shift_duration_and_downshift(SimTelemetryMan
                 details["rpm_pct"] = rpm_ratio * 100.0f;
                 err["details"] = details;
 
-                populate_common_metrics(sim, lap, err, i, i);
+                populate_common_metrics(lap, err, i, i);
                 results.push_back(err);
             }
         }
@@ -740,19 +775,19 @@ godot::Array DrivingAnalyzer::check_shift_duration_and_downshift(SimTelemetryMan
     return results;
 }
 
-godot::Array DrivingAnalyzer::check_over_slowing(SimTelemetryManager* sim, const godot::Dictionary& lap, const godot::Dictionary& reference_lap) {
+godot::Array DrivingAnalyzer::check_over_slowing(const godot::Dictionary& lap, const godot::Dictionary& reference_lap) {
     godot::Array results;
     if (reference_lap.is_empty()) return results; // we need a reference lap
     
     float track_length = 0.0f; // fallback for Spa
-    godot::Dictionary static_data = sim->get_loaded_session_static_data();
+    godot::Dictionary static_data = _static_data();
     if (static_data.has("track_length")) {
         track_length = static_data["track_length"];
     }
     if (track_length == 0.0f) return results;
 
-    String speed_ch = sim->get_channel_name("speed");
-    String pos_ch = sim->get_channel_name("normalized_car_position");
+    String speed_ch = _ch("speed");
+    String pos_ch = _ch("normalized_car_position");
 
     if (!lap.has(speed_ch) || !lap.has(pos_ch) || !reference_lap.has(speed_ch) || !reference_lap.has(pos_ch)) {
         return results;
@@ -778,8 +813,7 @@ godot::Array DrivingAnalyzer::check_over_slowing(SimTelemetryManager* sim, const
     float last_triggered_pos = -1.0f;
     // ensure window is distance-based
     // (approx 10 meters on each side = 20 meters total)
-    double spm = sim->get_loaded_session_samples_per_meter();
-    if (spm <= 0.0) spm = sim->get_samples_per_meter();
+    double spm = _spm();
     int window = std::max(5, (int)(10.0 * spm));
     
     for (int i = window; i < size - window; ++i) {
@@ -841,7 +875,7 @@ godot::Array DrivingAnalyzer::check_over_slowing(SimTelemetryManager* sim, const
                                 details["speed_diff"] = speed_diff;
                                 err["details"] = details;
 
-                                populate_common_metrics(sim, lap, err, i, i);
+                                populate_common_metrics(lap, err, i, i);
                                 results.push_back(err);
                                 
                                 last_triggered_pos = target_pos;
@@ -856,12 +890,12 @@ godot::Array DrivingAnalyzer::check_over_slowing(SimTelemetryManager* sim, const
     return results;
 }
 
-godot::Array DrivingAnalyzer::check_snap_oversteer(SimTelemetryManager* sim, const godot::Dictionary& lap) {
+godot::Array DrivingAnalyzer::check_snap_oversteer(const godot::Dictionary& lap) {
     godot::Array results;
     
-    String time_ch = sim->get_channel_name("i_current_time");
-    String pos_ch = sim->get_channel_name("normalized_car_position");
-    String yaw_ch = sim->get_channel_name("yaw_rate");
+    String time_ch = _ch("i_current_time");
+    String pos_ch = _ch("normalized_car_position");
+    String yaw_ch = _ch("yaw_rate");
 
     if (!lap.has(time_ch) || !lap.has(pos_ch) || !lap.has(yaw_ch)) {
         return results;
@@ -880,8 +914,8 @@ godot::Array DrivingAnalyzer::check_snap_oversteer(SimTelemetryManager* sim, con
     const float* p_ptr = pos_data.ptr();
     const float* y_ptr = yaw_data.ptr();
 
-    String us_ch = sim->get_channel_name("understeer_angle");
-    String speed_ch = sim->get_channel_name("speed");
+    String us_ch = _ch("understeer_angle");
+    String speed_ch = _ch("speed");
     if (lap.has(us_ch) && lap.has(speed_ch)) {
         PackedFloat32Array us_data = lap[us_ch];
         PackedFloat32Array speed_data = lap[speed_ch];
@@ -889,10 +923,10 @@ godot::Array DrivingAnalyzer::check_snap_oversteer(SimTelemetryManager* sim, con
             const float* us_ptr = us_data.ptr();
             const float* s_ptr = speed_data.ptr();
 
-            String fl_ch = sim->get_channel_name("slip_angle_fl");
-            String fr_ch = sim->get_channel_name("slip_angle_fr");
-            String rl_ch = sim->get_channel_name("slip_angle_rl");
-            String rr_ch = sim->get_channel_name("slip_angle_rr");
+            String fl_ch = _ch("slip_angle_fl");
+            String fr_ch = _ch("slip_angle_fr");
+            String rl_ch = _ch("slip_angle_rl");
+            String rr_ch = _ch("slip_angle_rr");
             PackedFloat32Array fl_data, fr_data, rl_data, rr_data;
             const float* fl_ptr = nullptr;
             const float* fr_ptr = nullptr;
@@ -938,7 +972,7 @@ godot::Array DrivingAnalyzer::check_snap_oversteer(SimTelemetryManager* sim, con
                 }
                 err["details"] = details;
 
-                populate_common_metrics(sim, lap, err, s_i, e_i);
+                populate_common_metrics(lap, err, s_i, e_i);
                 results.push_back(err);
             };
 
@@ -999,7 +1033,7 @@ godot::Array DrivingAnalyzer::check_snap_oversteer(SimTelemetryManager* sim, con
     }
 
     // fallback without slip angle
-    String steer_ch = sim->get_channel_name("steer_angle");
+    String steer_ch = _ch("steer_angle");
     if (!lap.has(steer_ch)) {
         return results;
     }
@@ -1034,7 +1068,7 @@ godot::Array DrivingAnalyzer::check_snap_oversteer(SimTelemetryManager* sim, con
         details["peak_yaw_rate"] = peak_yaw;
         err["details"] = details;
 
-        populate_common_metrics(sim, lap, err, snap_start_idx, end_idx);
+        populate_common_metrics(lap, err, snap_start_idx, end_idx);
         results.push_back(err);
     };
 
@@ -1088,13 +1122,13 @@ godot::Array DrivingAnalyzer::check_snap_oversteer(SimTelemetryManager* sim, con
     return results;
 }
 
-godot::Array DrivingAnalyzer::check_throttle_flutter(SimTelemetryManager* sim, const godot::Dictionary& lap) {
+godot::Array DrivingAnalyzer::check_throttle_flutter(const godot::Dictionary& lap) {
     godot::Array results;
     
-    String time_ch = sim->get_channel_name("i_current_time");
-    String gas_ch = sim->get_channel_name("throttle");
-    String pos_ch = sim->get_channel_name("normalized_car_position");
-    String gear_ch = sim->get_channel_name("gear");
+    String time_ch = _ch("i_current_time");
+    String gas_ch = _ch("throttle");
+    String pos_ch = _ch("normalized_car_position");
+    String gear_ch = _ch("gear");
 
     if (!lap.has(time_ch) || !lap.has(gas_ch) || !lap.has(pos_ch)) {
         return results;
@@ -1198,7 +1232,7 @@ godot::Array DrivingAnalyzer::check_throttle_flutter(SimTelemetryManager* sim, c
                     details["fluctuation_std_dev"] = (float)std_dev;
                     details["pedal_travel_pct"] = total_abs_movement;
                     err["details"] = details;
-                    populate_common_metrics(sim, lap, err, start_idx, end_idx);
+                    populate_common_metrics(lap, err, start_idx, end_idx);
                     results.push_back(err);
                 }
             }
@@ -1227,14 +1261,14 @@ godot::Array DrivingAnalyzer::check_throttle_flutter(SimTelemetryManager* sim, c
     return results;
 }
 
-godot::Array DrivingAnalyzer::check_loss_of_control(SimTelemetryManager* sim, const godot::Dictionary& lap) {
+godot::Array DrivingAnalyzer::check_loss_of_control(const godot::Dictionary& lap) {
     godot::Array results;
     
-    String time_ch = sim->get_channel_name("i_current_time");
-    String vel_x_ch = sim->get_channel_name("lateral_velocity");
-    String vel_z_ch = sim->get_channel_name("local_velocity_z");
-    String yaw_ch = sim->get_channel_name("yaw_rate");
-    String pos_ch = sim->get_channel_name("normalized_car_position");
+    String time_ch = _ch("i_current_time");
+    String vel_x_ch = _ch("lateral_velocity");
+    String vel_z_ch = _ch("local_velocity_z");
+    String yaw_ch = _ch("yaw_rate");
+    String pos_ch = _ch("normalized_car_position");
 
     if (!lap.has(time_ch) || !lap.has(vel_x_ch) || !lap.has(vel_z_ch) || !lap.has(yaw_ch) || !lap.has(pos_ch)) {
         return results;
@@ -1278,7 +1312,7 @@ godot::Array DrivingAnalyzer::check_loss_of_control(SimTelemetryManager* sim, co
             details["peak_slip_deg"] = peak_slip;
             details["peak_yaw_rate"] = peak_yaw;
             err["details"] = details;
-            populate_common_metrics(sim, lap, err, start_idx, end_idx);
+            populate_common_metrics(lap, err, start_idx, end_idx);
             results.push_back(err);
         }
     };
@@ -1329,12 +1363,12 @@ godot::Array DrivingAnalyzer::check_loss_of_control(SimTelemetryManager* sim, co
     return results;
 }
 
-godot::Array DrivingAnalyzer::check_understeer(SimTelemetryManager* sim, const godot::Dictionary& lap) {
+godot::Array DrivingAnalyzer::check_understeer(const godot::Dictionary& lap) {
     godot::Array results;
     
-    String time_ch = sim->get_channel_name("i_current_time");
-    String pos_ch = sim->get_channel_name("normalized_car_position");
-    String speed_ch = sim->get_channel_name("speed");
+    String time_ch = _ch("i_current_time");
+    String pos_ch = _ch("normalized_car_position");
+    String speed_ch = _ch("speed");
 
     if (!lap.has(time_ch) || !lap.has(pos_ch) || !lap.has(speed_ch)) {
         return results;
@@ -1353,13 +1387,13 @@ godot::Array DrivingAnalyzer::check_understeer(SimTelemetryManager* sim, const g
     const float* p_ptr = pos_data.ptr();
     const float* s_ptr = speed_data.ptr();
 
-    String us_ch = sim->get_channel_name("understeer_angle");
+    String us_ch = _ch("understeer_angle");
     if (lap.has(us_ch)) {
         PackedFloat32Array us_data = lap[us_ch];
         if (us_data.size() == size) {
             const float* us_ptr = us_data.ptr();
 
-            String latg_ch = sim->get_channel_name("lateral_g");
+            String latg_ch = _ch("lateral_g");
             PackedFloat32Array latg_data;
             const float* latg_ptr = nullptr;
             if (lap.has(latg_ch)) {
@@ -1367,10 +1401,10 @@ godot::Array DrivingAnalyzer::check_understeer(SimTelemetryManager* sim, const g
                 if (latg_data.size() == size) latg_ptr = latg_data.ptr();
             }
 
-            String fl_ch = sim->get_channel_name("slip_angle_fl");
-            String fr_ch = sim->get_channel_name("slip_angle_fr");
-            String rl_ch = sim->get_channel_name("slip_angle_rl");
-            String rr_ch = sim->get_channel_name("slip_angle_rr");
+            String fl_ch = _ch("slip_angle_fl");
+            String fr_ch = _ch("slip_angle_fr");
+            String rl_ch = _ch("slip_angle_rl");
+            String rr_ch = _ch("slip_angle_rr");
             PackedFloat32Array fl_data, fr_data, rl_data, rr_data;
             const float* fl_ptr = nullptr;
             const float* fr_ptr = nullptr;
@@ -1407,7 +1441,7 @@ godot::Array DrivingAnalyzer::check_understeer(SimTelemetryManager* sim, const g
                     details["peak_rear_slip_deg"] = peak_rear;
                 }
                 err["details"] = details;
-                populate_common_metrics(sim, lap, err, s_i, e_i);
+                populate_common_metrics(lap, err, s_i, e_i);
                 results.push_back(err);
             };
 
@@ -1456,8 +1490,8 @@ godot::Array DrivingAnalyzer::check_understeer(SimTelemetryManager* sim, const g
     }
 
     // fallback to old method
-    String steer_ch = sim->get_channel_name("steer_angle");
-    String yaw_ch = sim->get_channel_name("yaw_rate");
+    String steer_ch = _ch("steer_angle");
+    String yaw_ch = _ch("yaw_rate");
     if (!lap.has(steer_ch) || !lap.has(yaw_ch)) {
         return results;
     }
@@ -1494,7 +1528,7 @@ godot::Array DrivingAnalyzer::check_understeer(SimTelemetryManager* sim, const g
             details["peak_steer_diff"] = peak_steer_diff;
             details["peak_steer_pct"] = peak_steer;
             err["details"] = details;
-            populate_common_metrics(sim, lap, err, start_idx, end_idx);
+            populate_common_metrics(lap, err, start_idx, end_idx);
             results.push_back(err);
         }
     };
@@ -1561,21 +1595,21 @@ godot::Array DrivingAnalyzer::check_understeer(SimTelemetryManager* sim, const g
     return results;
 }
 
-godot::Array DrivingAnalyzer::check_drs_usage(SimTelemetryManager* sim, const godot::Dictionary& lap) {
+godot::Array DrivingAnalyzer::check_drs_usage(const godot::Dictionary& lap) {
     godot::Array results;
-    if (!sim->supports_drs()) return results;
+    if (!_supports_drs()) return results;
 
-    godot::Dictionary static_data = sim->get_loaded_session_static_data();
+    godot::Dictionary static_data = _static_data();
     if (static_data.has("hasDRS") && (int)static_data["hasDRS"] == 0) {
         return results;
     }
 
-    String time_ch = sim->get_channel_name("i_current_time");
-    String pos_ch = sim->get_channel_name("normalized_car_position");
-    String gas_ch = sim->get_channel_name("throttle");
-    String avail_ch = sim->get_channel_name("drs_available");
-    String enabled_ch = sim->get_channel_name("drs_enabled");
-    String drs_ch = sim->get_channel_name("drs");
+    String time_ch = _ch("i_current_time");
+    String pos_ch = _ch("normalized_car_position");
+    String gas_ch = _ch("throttle");
+    String avail_ch = _ch("drs_available");
+    String enabled_ch = _ch("drs_enabled");
+    String drs_ch = _ch("drs");
 
     if (!lap.has(time_ch) || !lap.has(pos_ch) || !lap.has(gas_ch) || !lap.has(avail_ch) || !lap.has(enabled_ch)) {
         return results;
@@ -1634,7 +1668,7 @@ godot::Array DrivingAnalyzer::check_drs_usage(SimTelemetryManager* sim, const go
         details["zone_duration_ms"] = zone_time_ms;
         err["details"] = details;
 
-        populate_common_metrics(sim, lap, err, zone_start_idx, end_idx);
+        populate_common_metrics(lap, err, zone_start_idx, end_idx);
         results.push_back(err);
     };
 
@@ -1674,7 +1708,7 @@ godot::Array DrivingAnalyzer::check_drs_usage(SimTelemetryManager* sim, const go
                     details["delay_ms"] = zone_time_ms;
                     err["details"] = details;
 
-                    populate_common_metrics(sim, lap, err, zone_start_idx, i);
+                    populate_common_metrics(lap, err, zone_start_idx, i);
                     results.push_back(err);
                 }
             }
@@ -1695,17 +1729,17 @@ godot::Array DrivingAnalyzer::check_drs_usage(SimTelemetryManager* sim, const go
     return results;
 }
 
-godot::Array DrivingAnalyzer::check_wheel_lockup(SimTelemetryManager* sim, const godot::Dictionary& lap) {
+godot::Array DrivingAnalyzer::check_wheel_lockup(const godot::Dictionary& lap) {
     godot::Array results;
 
-    String time_ch = sim->get_channel_name("i_current_time");
-    String pos_ch = sim->get_channel_name("normalized_car_position");
-    String speed_ch = sim->get_channel_name("speed");
-    String brake_ch = sim->get_channel_name("brake");
-    String fl_ch = sim->get_channel_name("slip_ratio_fl");
-    String fr_ch = sim->get_channel_name("slip_ratio_fr");
-    String rl_ch = sim->get_channel_name("slip_ratio_rl");
-    String rr_ch = sim->get_channel_name("slip_ratio_rr");
+    String time_ch = _ch("i_current_time");
+    String pos_ch = _ch("normalized_car_position");
+    String speed_ch = _ch("speed");
+    String brake_ch = _ch("brake");
+    String fl_ch = _ch("slip_ratio_fl");
+    String fr_ch = _ch("slip_ratio_fr");
+    String rl_ch = _ch("slip_ratio_rl");
+    String rr_ch = _ch("slip_ratio_rr");
 
     if (!lap.has(time_ch) || !lap.has(pos_ch) || !lap.has(speed_ch) || !lap.has(brake_ch) ||
         !lap.has(fl_ch) || !lap.has(fr_ch) || !lap.has(rl_ch) || !lap.has(rr_ch)) {
@@ -1755,7 +1789,7 @@ godot::Array DrivingAnalyzer::check_wheel_lockup(SimTelemetryManager* sim, const
         details["peak_brake_pct"] = peak_brake;
         err["details"] = details;
 
-        populate_common_metrics(sim, lap, err, s_i, e_i);
+        populate_common_metrics(lap, err, s_i, e_i);
         results.push_back(err);
     };
 
@@ -1807,17 +1841,17 @@ godot::Array DrivingAnalyzer::check_wheel_lockup(SimTelemetryManager* sim, const
     return results;
 }
 
-godot::Array DrivingAnalyzer::check_wheelspin(SimTelemetryManager* sim, const godot::Dictionary& lap) {
+godot::Array DrivingAnalyzer::check_wheelspin(const godot::Dictionary& lap) {
     godot::Array results;
 
-    String time_ch = sim->get_channel_name("i_current_time");
-    String pos_ch = sim->get_channel_name("normalized_car_position");
-    String speed_ch = sim->get_channel_name("speed");
-    String gas_ch = sim->get_channel_name("throttle");
-    String fl_ch = sim->get_channel_name("slip_ratio_fl");
-    String fr_ch = sim->get_channel_name("slip_ratio_fr");
-    String rl_ch = sim->get_channel_name("slip_ratio_rl");
-    String rr_ch = sim->get_channel_name("slip_ratio_rr");
+    String time_ch = _ch("i_current_time");
+    String pos_ch = _ch("normalized_car_position");
+    String speed_ch = _ch("speed");
+    String gas_ch = _ch("throttle");
+    String fl_ch = _ch("slip_ratio_fl");
+    String fr_ch = _ch("slip_ratio_fr");
+    String rl_ch = _ch("slip_ratio_rl");
+    String rr_ch = _ch("slip_ratio_rr");
 
     if (!lap.has(time_ch) || !lap.has(pos_ch) || !lap.has(speed_ch) || !lap.has(gas_ch) ||
         !lap.has(fl_ch) || !lap.has(fr_ch) || !lap.has(rl_ch) || !lap.has(rr_ch)) {
@@ -1867,7 +1901,7 @@ godot::Array DrivingAnalyzer::check_wheelspin(SimTelemetryManager* sim, const go
         details["peak_throttle_pct"] = peak_gas;
         err["details"] = details;
 
-        populate_common_metrics(sim, lap, err, s_i, e_i);
+        populate_common_metrics(lap, err, s_i, e_i);
         results.push_back(err);
     };
 

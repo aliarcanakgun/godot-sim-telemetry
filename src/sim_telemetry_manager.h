@@ -18,7 +18,8 @@ class SimTelemetryManager : public Node {
     GDCLASS(SimTelemetryManager, Node)
 
 private:
-    std::unique_ptr<ISimProvider> active_provider;
+    std::unique_ptr<ISimProvider> live_provider;
+    std::unique_ptr<ISimProvider> loaded_provider;
     String current_sim_id = "";
     
     // properties
@@ -46,13 +47,20 @@ public:
     String get_current_sim_id() const;
 
     // logging
-    String start_logging(const String& output_file_path);
+    String start_logging(const String& output_file_path = "", bool save_to_disk = true);
     String finish_logging(const String& output_file_path = "");
     bool is_currently_logging() const;
 
     // live data
     Dictionary get_live_static_data();
     Ref<GDLapTelemetry> get_live_snapshot();
+    Dictionary get_live_frame();
+    int64_t get_live_session_generation() const;
+    int get_live_lap_count();
+    Dictionary get_live_session_metadata();
+    Dictionary get_live_lap_stats(int lap_index);
+    Ref<GDLapTelemetry> get_live_lap_data(int lap_index);
+    Dictionary get_live_lap_delta(int64_t expected_gen, int expected_lap_index, int from_index, const PackedStringArray& channels = PackedStringArray());
     int get_sim_status();
 
     // loading
@@ -70,9 +78,11 @@ public:
     double get_loaded_session_total_laps();
     Dictionary get_loaded_session_lap_stats(int lap_index);
     Dictionary calculate_lap_time_delta(const String& target_file_path, int target_lap_index = 0, const String& current_file_path = "", int current_lap_index = 0, const PackedFloat32Array& reference_positions = PackedFloat32Array());
+    Dictionary calculate_lap_time_delta_from_data(const Dictionary& target_lap, const Dictionary& current_lap, double spm = 1.0, const PackedFloat32Array& reference_positions = PackedFloat32Array());
 
     // analysis
     Array analyze_lap(const Dictionary& lap_data, const Dictionary& reference_lap_data = Dictionary());
+    Array analyze_live_lap(const Dictionary& lap_data, const Dictionary& reference_lap_data = Dictionary(), bool is_in_progress = false);
 
     // getters/setters
 
@@ -81,12 +91,13 @@ public:
         if (p_samples_per_meter <= 0.0) return;
         if (!is_currently_logging()) {
             samples_per_meter = p_samples_per_meter; 
-            if (active_provider) active_provider->set_samples_per_meter(samples_per_meter);
+            if (live_provider) live_provider->set_samples_per_meter(samples_per_meter);
         }
     }
 
     String get_save_file_signature() const { 
-        if (active_provider) return active_provider->get_save_file_signature();
+        if (live_provider) return live_provider->get_save_file_signature();
+        if (loaded_provider) return loaded_provider->get_save_file_signature();
         return "";
     }
     
@@ -102,7 +113,12 @@ public:
     // utils
     Vector2 get_array_min_max(const Variant& arr);
     String get_channel_name(const String& standard_name);
-    bool supports_drs() const { return active_provider ? active_provider->supports_drs() : false; }
+    String get_live_channel_name(const String& standard_name);
+    bool supports_drs() const {
+        if (loaded_provider) return loaded_provider->supports_drs();
+        return live_provider ? live_provider->supports_drs() : false;
+    }
+    bool live_supports_drs() const { return live_provider ? live_provider->supports_drs() : false; }
 };
 
 } // namespace godot

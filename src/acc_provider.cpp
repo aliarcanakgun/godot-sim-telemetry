@@ -138,13 +138,32 @@ void ACCProvider::set_auto_save_callback(std::function<void(godot::String)> call
     auto_save_callback = callback;
 }
 
-String ACCProvider::start_capture(const String& output_file_path) {
-    if (output_file_path.is_empty()) return "Output file path is empty.";
+void ACCProvider::set_live_lap_completed_callback(std::function<void(int)> callback) {
+    live_lap_completed_callback = callback;
+}
+
+void ACCProvider::set_live_session_reset_callback(std::function<void(int64_t)> callback) {
+    live_session_reset_callback = callback;
+}
+
+String ACCProvider::start_capture(const String& output_file_path, bool p_save_to_disk) {
+    if (p_save_to_disk && output_file_path.is_empty()) return "Output file path is empty.";
     if (is_logging) return "Already logging.";
     session_output_file_path = output_file_path;
+    save_to_disk.store(p_save_to_disk);
 
-    session_type_counts.clear();
-    sessions_data.clear();
+    {
+        std::lock_guard<std::mutex> lock(data_mutex);
+        session_type_counts.clear();
+        sessions_data.clear();
+        live_session_gen.fetch_add(1);
+    }
+    {
+        std::lock_guard<std::mutex> slock(live_summary_mutex);
+        live_summaries_gen = -1;
+        live_lap_summaries.clear();
+    }
+
     last_lap_count = 0;
     last_physics_packet_id = -1;
     last_i_current_time = 0;
@@ -167,6 +186,12 @@ String ACCProvider::stop_capture(const String& output_file_path) {
 
     std::lock_guard<std::mutex> lock(data_mutex);
 
+    if (!save_to_disk.load()) {
+        sessions_data.clear();
+        live_session_gen.fetch_add(1);
+        return "";
+    }
+
     if (sessions_data.empty()) return "No valid telemetry data was recorded.";
     if (!dataStatic || !dataGraphic) return "Data pointer is null";
 
@@ -183,8 +208,9 @@ String ACCProvider::stop_capture(const String& output_file_path) {
     String base_path = output.get_basename();
     String final_path = base_path + session_suffix + "." + extension;
 
-    std::vector<ACC_LapDataChannels> data_to_save = std::move(sessions_data);
+    std::vector<std::shared_ptr<ACC_LapDataChannels>> data_to_save = std::move(sessions_data);
     sessions_data.clear();
+    live_session_gen.fetch_add(1);
     
     ACC_SPageStatic static_copy = *dataStatic;
 
@@ -213,37 +239,26 @@ String ACCProvider::_get_session_suffix(int session_enum) {
     }
 }
 
-void ACCProvider::_flush_sessions_to_disk(std::vector<ACC_LapDataChannels> data_to_save, ACC_SPageStatic static_data_copy, double save_spm, String path) {
-    // remove empty/junk laps
-    // NOTE: some checks will yield incorrect results
-    //       if the last lap is removed.
-
-    // for (auto it = data_to_save.begin(); it != data_to_save.end(); ) {
-    //     if (it->speedKmh.empty() || it->iCurrentTime.empty() || it->timestamp.size() < 10) {
-    //         it = data_to_save.erase(it);
-    //     } else {
-    //         ++it;
-    //     }
-    // }
-    
-    if (data_to_save.empty()) return; // nothing to save
+void ACCProvider::_flush_sessions_to_disk(std::vector<std::shared_ptr<ACC_LapDataChannels>> data_to_save, ACC_SPageStatic static_data_copy, double save_spm, String path) {
+    if (data_to_save.empty()) return;
 
     std::vector<float> boundaries = get_acc_sectors(wchar_to_gdstring(static_data_copy.track, 33).to_lower());
-    for (auto& lap : data_to_save) {
-        if (lap.speedKmh.empty()) continue;
+    for (auto& lap_ptr : data_to_save) {
+        if (!lap_ptr || lap_ptr->speedKmh.empty()) continue;
+        auto& lap = *lap_ptr;
         int current_sector = 0;
         
         // initialize correct sector for the starting position of the lap
         if (!lap.normalizedCarPosition.empty()) {
             float start_pos = lap.normalizedCarPosition[0];
-            while (current_sector < boundaries.size() && start_pos >= boundaries[current_sector]) {
+            while (current_sector < (int)boundaries.size() && start_pos >= boundaries[current_sector]) {
                 current_sector++;
             }
         }
 
         for (size_t j = 0; j < lap.normalizedCarPosition.size(); j++) {
             float pos = lap.normalizedCarPosition[j];
-            while (current_sector < boundaries.size() && pos >= boundaries[current_sector]) {
+            while (current_sector < (int)boundaries.size() && pos >= boundaries[current_sector]) {
                 current_sector++;
             }
             if (j < lap.currentSectorIndex.size()) {
@@ -285,10 +300,12 @@ void ACCProvider::_flush_sessions_to_disk(std::vector<ACC_LapDataChannels> data_
 
     for (uint64_t idx = 0; idx < data_to_save.size(); ++idx) {
         lap_offsets[idx] = outfile.tellp();
-        data_to_save[idx].write_to_stream(outfile);
-        data_to_save[idx] = ACC_LapDataChannels();
+        if (data_to_save[idx]) {
+            data_to_save[idx]->write_to_stream(outfile);
+            data_to_save[idx].reset();
+        }
     }
-    std::vector<ACC_LapDataChannels>().swap(data_to_save);
+    std::vector<std::shared_ptr<ACC_LapDataChannels>>().swap(data_to_save);
 
     outfile.seekp(offsets_pos);
     outfile.write(lap_offsets.data(), total_laps * sizeof(uint64_t));
@@ -339,8 +356,9 @@ void ACCProvider::apply_math_conversions_in_place(ACC_LapDataChannels& lap) {
     to_rpm(lap.wheelAngularSpeed_fl); to_rpm(lap.wheelAngularSpeed_fr); to_rpm(lap.wheelAngularSpeed_rl); to_rpm(lap.wheelAngularSpeed_rr);
 }
 
-Dictionary ACCProvider::_lap_to_dict(const ACC_LapDataChannels& c) {
+Dictionary ACCProvider::_lap_to_dict(const ACC_LapDataChannels& c, const ACC_SPageStatic& stat, double spm) {
     Dictionary d;
+    if (spm <= 0.0) spm = samples_per_meter;
     // map vectors to godot packed arrays
     d["timestamp"] = to_float_array(c.timestamp);
     d["packetId_graphic"] = to_int_array(c.packetId_graphic);
@@ -367,7 +385,7 @@ Dictionary ACCProvider::_lap_to_dict(const ACC_LapDataChannels& c) {
     d["rpms"] = to_int_array(c.rpms);
     d["steerAngle"] = to_float_array(c.steerAngle); // already converted
     
-    int derivative_smoothing_window = std::max(3, (int)(5.0 * samples_per_meter));
+    int derivative_smoothing_window = std::max(3, (int)(5.0 * spm));
     if (derivative_smoothing_window % 2 == 0) derivative_smoothing_window += 1;
     d["steerVelo"] = calc_derivative(c.steerAngle, c.iCurrentTime, derivative_smoothing_window, 1.0f);
     
@@ -461,7 +479,7 @@ Dictionary ACCProvider::_lap_to_dict(const ACC_LapDataChannels& c) {
     d["clutch"] = to_float_array(c.clutch);
     d["brakeBias_raw"] = to_float_array(c.brakeBias);
 
-    String car_model = wchar_to_gdstring(loaded_session_static_data.carModel, 33);
+    String car_model = wchar_to_gdstring(stat.carModel, 33);
     d["brakeBias"] = to_float_array_offset(c.brakeBias, get_acc_bbias_offset(car_model));
     
     d["localVelocity_x"] = to_float_array(c.localVelocity_x);
@@ -512,7 +530,6 @@ Dictionary ACCProvider::_lap_to_dict(const ACC_LapDataChannels& c) {
     PackedFloat32Array slip_rr = to_float_array(c.slipAngle_RR);
     d["slipAngle_FL"] = slip_fl; d["slipAngle_FR"] = slip_fr; d["slipAngle_RL"] = slip_rl; d["slipAngle_RR"] = slip_rr;
 
-    double spm = loaded_session_samples_per_meter > 0.0 ? loaded_session_samples_per_meter : samples_per_meter;
     int balance_smooth_win = std::max(3, (int)std::round(2.0 * spm));
     if (balance_smooth_win % 2 == 0) balance_smooth_win += 1;
     d["understeerAngle"] = calc_understeer_angle(slip_fl, slip_fr, slip_rl, slip_rr, c.speedKmh, balance_smooth_win);
@@ -603,15 +620,972 @@ Dictionary ACCProvider::_lap_to_dict(const ACC_LapDataChannels& c) {
 }
 
 Dictionary ACCProvider::get_live_snapshot() {
-    if (!is_connected_flag || !dataPhysics || !dataGraphic || sessions_data.empty()) {
+    if (!is_connected_flag || !dataPhysics || !dataGraphic) {
         return Dictionary();
     }
-    std::lock_guard<std::mutex> lock(data_mutex);
-    
     // copy last lap to prevent modification
-    ACC_LapDataChannels lap_copy = sessions_data.back();
+    ACC_LapDataChannels lap_copy;
+    ACC_SPageStatic static_copy{};
+    double spm = samples_per_meter;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex);
+        if (sessions_data.empty() || !sessions_data.back()) {
+            return Dictionary();
+        }
+        lap_copy = *sessions_data.back();
+        if (dataStatic) static_copy = *dataStatic;
+    }
+
+    _unwrap_lap_positions(lap_copy);
     apply_math_conversions_in_place(lap_copy);
-    return _lap_to_dict(lap_copy);
+    return _lap_to_dict(lap_copy, static_copy, spm);
+}
+
+Dictionary ACCProvider::get_live_frame() {
+    if (!is_connected_flag || !dataPhysics || !dataGraphic) {
+        return Dictionary();
+    }
+
+    ACC_SPagePhysics phys = *dataPhysics;
+    ACC_SPageGraphic gfx = *dataGraphic;
+    String car_model = dataStatic ? wchar_to_gdstring(dataStatic->carModel, 33) : String("");
+
+    int player_id = gfx.playerCarID;
+    int found_index = 0;
+    if (player_id >= 0 && player_id < 60 && gfx.carID[player_id] == player_id) {
+        found_index = player_id;
+    } else if (player_id >= 0) {
+        for (int i = 0; i < 60; ++i) {
+            if (gfx.carID[i] == player_id) {
+                found_index = i;
+                break;
+            }
+        }
+    }
+
+    Dictionary d;
+    d["status"] = (int)gfx.status;
+    d["session"] = (int)gfx.session;
+    d["flag"] = (int)gfx.flag;
+    d["is_in_pit"] = gfx.isInPit != 0;
+    d["is_in_pit_lane"] = gfx.isInPitLane != 0;
+    d["pit_limiter_on"] = phys.pitLimiterOn != 0;
+    d["session_time_left"] = gfx.sessionTimeLeft;
+
+    d["completed_laps"] = gfx.completedLaps;
+    d["current_sector"] = gfx.currentSectorIndex;
+    d["i_current_time"] = gfx.iCurrentTime;
+    d["i_last_time"] = gfx.iLastTime;
+    d["i_best_time"] = gfx.iBestTime;
+    d["last_sector_time"] = gfx.lastSectorTime;
+    d["current_time"] = wchar_to_gdstring(gfx.currentTime, 15);
+    d["last_time"] = wchar_to_gdstring(gfx.lastTime, 15);
+    d["best_time"] = wchar_to_gdstring(gfx.bestTime, 15);
+    d["normalized_car_position"] = gfx.normalizedCarPosition;
+    d["car_position"] = Vector3(gfx.carCoordinates[found_index][0], gfx.carCoordinates[found_index][1], gfx.carCoordinates[found_index][2]);
+    d["position"] = gfx.position;
+
+    d["speed"] = phys.speedKmh;
+    d["rpm"] = phys.rpms;
+    d["gear"] = phys.gear - 1;
+    d["throttle"] = phys.gas * 100.0f;
+    d["brake"] = phys.brake * 100.0f;
+    d["clutch"] = (1.0f - phys.clutch) * 100.0f;
+    d["steer_angle"] = phys.steerAngle * 100.0f;
+    d["fuel"] = phys.fuel;
+    d["brake_bias"] = phys.brakeBias * 100.0f + get_acc_bbias_offset(car_model);
+    d["tc"] = gfx.TC;
+    d["tc_cut"] = gfx.TCCUT;
+    d["abs"] = gfx.ABS;
+    d["engine_map"] = gfx.EngineMap;
+    d["tc_in_action"] = phys.tcinAction != 0;
+    d["abs_in_action"] = phys.absInAction != 0;
+
+    d["tyre_temp_core"] = Vector4(phys.tyreCoreTemperature[0], phys.tyreCoreTemperature[1], phys.tyreCoreTemperature[2], phys.tyreCoreTemperature[3]);
+    d["tyre_temp_i"] = Vector4(phys.tyreTempI[0], phys.tyreTempI[1], phys.tyreTempI[2], phys.tyreTempI[3]);
+    d["tyre_temp_m"] = Vector4(phys.tyreTempM[0], phys.tyreTempM[1], phys.tyreTempM[2], phys.tyreTempM[3]);
+    d["tyre_temp_o"] = Vector4(phys.tyreTempO[0], phys.tyreTempO[1], phys.tyreTempO[2], phys.tyreTempO[3]);
+    d["tyre_pressure"] = Vector4(phys.wheelsPressure[0], phys.wheelsPressure[1], phys.wheelsPressure[2], phys.wheelsPressure[3]);
+    d["tyre_wear"] = Vector4(phys.tyreWear[0], phys.tyreWear[1], phys.tyreWear[2], phys.tyreWear[3]);
+    d["brake_temp"] = Vector4(phys.brakeTemp[0], phys.brakeTemp[1], phys.brakeTemp[2], phys.brakeTemp[3]);
+    float f_bp = get_acc_bpressure_multiplier(car_model, true) * 10.0f;
+    float r_bp = get_acc_bpressure_multiplier(car_model, false) * 10.0f;
+    d["brake_pressure"] = Vector4(phys.brakePressure[0] * f_bp, phys.brakePressure[1] * f_bp, phys.brakePressure[2] * r_bp, phys.brakePressure[3] * r_bp);
+    d["tyre_compound"] = wchar_to_gdstring(gfx.tyreCompound, 33);
+
+    d["air_temp"] = phys.airTemp;
+    d["road_temp"] = phys.roadTemp;
+    d["water_temp"] = phys.waterTemp;
+    d["wind_speed"] = gfx.windSpeed;
+    d["wind_direction"] = gfx.windDirection;
+    d["surface_grip"] = gfx.surfaceGrip;
+    d["performance_meter"] = phys.performanceMeter;
+    d["number_of_tyres_out"] = phys.numberOfTyresOut;
+    d["penalty_time"] = gfx.penaltyTime;
+
+    d["is_valid_lap"] = gfx.isValidLap != 0;
+    d["fuel_x_lap"] = gfx.fuelXLap;
+    d["fuel_estimated_laps"] = gfx.fuelEstimatedLaps;
+    d["used_fuel"] = gfx.usedFuel;
+    d["i_delta_lap_time"] = gfx.iDeltaLapTime;
+    d["i_estimated_lap_time"] = gfx.iEstimatedLapTime;
+    d["track_grip_status"] = (int)gfx.trackGripStatus;
+    d["rain_intensity"] = (int)gfx.rainIntensity;
+
+    return d;
+}
+
+int ACCProvider::get_live_lap_count() {
+    std::lock_guard<std::mutex> lock(data_mutex);
+    return (int)sessions_data.size();
+}
+
+Dictionary ACCProvider::get_live_lap_data(int lap_index) {
+    if (!is_connected_flag) return Dictionary();
+
+    std::shared_ptr<ACC_LapDataChannels> lap_ptr;
+    ACC_LapDataChannels active_copy;
+    bool is_active_lap = false;
+    ACC_SPageStatic static_copy{};
+    double spm = samples_per_meter;
+
+    {
+        std::lock_guard<std::mutex> lock(data_mutex);
+        if (lap_index < 0 || lap_index >= (int)sessions_data.size() || !sessions_data[lap_index]) {
+            return Dictionary();
+        }
+        if (lap_index < (int)sessions_data.size() - 1) {
+            // completed laps are immutable
+            lap_ptr = sessions_data[lap_index];
+        } else {
+            active_copy = *sessions_data[lap_index];
+            is_active_lap = true;
+        }
+        if (dataStatic) static_copy = *dataStatic;
+    }
+
+    ACC_LapDataChannels work = is_active_lap ? std::move(active_copy) : *lap_ptr;
+    if (work.speedKmh.empty()) return Dictionary();
+
+    _unwrap_lap_positions(work);
+    apply_math_conversions_in_place(work);
+    return _lap_to_dict(work, static_copy, spm);
+}
+
+bool ACCProvider::_is_windowed_channel(const String& ch) {
+    return ch == "steerVelo" ||
+           ch == "damperVelocity_fl" || ch == "damperVelocity_fr" || ch == "damperVelocity_rl" || ch == "damperVelocity_rr" ||
+           ch == "understeerAngle";
+}
+
+ACC_LapDataChannels ACCProvider::_copy_lap_slice(const ACC_LapDataChannels& src, size_t start, size_t count, const std::vector<String>& channels) const {
+    ACC_LapDataChannels out;
+    if (channels.empty()) {
+        #define COPY_ALL(vec) out.vec = copy_vec_slice(src.vec, start, count)
+        COPY_ALL(timestamp); COPY_ALL(packetId_graphic); COPY_ALL(iCurrentTime); COPY_ALL(iLastTime); COPY_ALL(iBestTime);
+        COPY_ALL(normalizedCarPosition); COPY_ALL(distanceTraveled); COPY_ALL(replayTimeMultiplier); COPY_ALL(numberOfLaps); COPY_ALL(completedLaps);
+        COPY_ALL(currentTime); COPY_ALL(lastTime); COPY_ALL(bestTime); COPY_ALL(split); COPY_ALL(tyreCompound);
+        COPY_ALL(packetId_physics); COPY_ALL(gas); COPY_ALL(brake); COPY_ALL(fuel); COPY_ALL(gear); COPY_ALL(rpms);
+        COPY_ALL(steerAngle); COPY_ALL(speedKmh); COPY_ALL(isAIControlled);
+        COPY_ALL(velocity_x); COPY_ALL(velocity_y); COPY_ALL(velocity_z);
+        COPY_ALL(accG_x); COPY_ALL(accG_y); COPY_ALL(accG_z);
+        COPY_ALL(wheelSlip_fl); COPY_ALL(wheelSlip_fr); COPY_ALL(wheelSlip_rl); COPY_ALL(wheelSlip_rr);
+        COPY_ALL(wheelLoad_fl); COPY_ALL(wheelLoad_fr); COPY_ALL(wheelLoad_rl); COPY_ALL(wheelLoad_rr);
+        COPY_ALL(wheelsPressure_fl); COPY_ALL(wheelsPressure_fr); COPY_ALL(wheelsPressure_rl); COPY_ALL(wheelsPressure_rr);
+        COPY_ALL(wheelAngularSpeed_fl); COPY_ALL(wheelAngularSpeed_fr); COPY_ALL(wheelAngularSpeed_rl); COPY_ALL(wheelAngularSpeed_rr);
+        COPY_ALL(tyreWear_fl); COPY_ALL(tyreWear_fr); COPY_ALL(tyreWear_rl); COPY_ALL(tyreWear_rr);
+        COPY_ALL(tyreDirtyLevel_fl); COPY_ALL(tyreDirtyLevel_fr); COPY_ALL(tyreDirtyLevel_rl); COPY_ALL(tyreDirtyLevel_rr);
+        COPY_ALL(tyreCoreTemperature_fl); COPY_ALL(tyreCoreTemperature_fr); COPY_ALL(tyreCoreTemperature_rl); COPY_ALL(tyreCoreTemperature_rr);
+        COPY_ALL(camberRAD_fl); COPY_ALL(camberRAD_fr); COPY_ALL(camberRAD_rl); COPY_ALL(camberRAD_rr);
+        COPY_ALL(suspensionTravel_fl); COPY_ALL(suspensionTravel_fr); COPY_ALL(suspensionTravel_rl); COPY_ALL(suspensionTravel_rr);
+        COPY_ALL(brakeTemp_fl); COPY_ALL(brakeTemp_fr); COPY_ALL(brakeTemp_rl); COPY_ALL(brakeTemp_rr);
+        COPY_ALL(tyreTempI_fl); COPY_ALL(tyreTempI_fr); COPY_ALL(tyreTempI_rl); COPY_ALL(tyreTempI_rr);
+        COPY_ALL(tyreTempM_fl); COPY_ALL(tyreTempM_fr); COPY_ALL(tyreTempM_rl); COPY_ALL(tyreTempM_rr);
+        COPY_ALL(tyreTempO_fl); COPY_ALL(tyreTempO_fr); COPY_ALL(tyreTempO_rl); COPY_ALL(tyreTempO_rr);
+        COPY_ALL(drs); COPY_ALL(tc); COPY_ALL(heading); COPY_ALL(pitch); COPY_ALL(roll); COPY_ALL(cgHeight);
+        COPY_ALL(pitLimiterOn); COPY_ALL(abs); COPY_ALL(kersCharge); COPY_ALL(kersInput); COPY_ALL(autoShifterOn);
+        COPY_ALL(rideHeight_f); COPY_ALL(rideHeight_r); COPY_ALL(turboBoost); COPY_ALL(ballast); COPY_ALL(airDensity);
+        COPY_ALL(airTemp); COPY_ALL(roadTemp);
+        COPY_ALL(localAngularVel_x); COPY_ALL(localAngularVel_y); COPY_ALL(localAngularVel_z);
+        COPY_ALL(finalFF); COPY_ALL(performanceMeter); COPY_ALL(engineBrake); COPY_ALL(ersRecoveryLevel);
+        COPY_ALL(ersPowerLevel); COPY_ALL(ersHeatCharging); COPY_ALL(ersIsCharging); COPY_ALL(kersCurrentKJ);
+        COPY_ALL(drsAvailable); COPY_ALL(drsEnabled); COPY_ALL(clutch); COPY_ALL(brakeBias);
+        COPY_ALL(localVelocity_x); COPY_ALL(localVelocity_y); COPY_ALL(localVelocity_z);
+        COPY_ALL(carDamage_0); COPY_ALL(carDamage_1); COPY_ALL(carDamage_2); COPY_ALL(carDamage_3); COPY_ALL(carDamage_4);
+        COPY_ALL(numberOfTyresOut);
+        COPY_ALL(status); COPY_ALL(session); COPY_ALL(position); COPY_ALL(sessionTimeLeft); COPY_ALL(isInPit);
+        COPY_ALL(currentSectorIndex); COPY_ALL(lastSectorTime);
+        COPY_ALL(carCoordinates_x); COPY_ALL(carCoordinates_y); COPY_ALL(carCoordinates_z);
+        COPY_ALL(carCoordinates); COPY_ALL(carID); COPY_ALL(activeCars); COPY_ALL(playerCarID);
+        COPY_ALL(penaltyTime); COPY_ALL(flag); COPY_ALL(penalty); COPY_ALL(idealLineOn); COPY_ALL(isInPitLane);
+        COPY_ALL(surfaceGrip); COPY_ALL(mandatoryPitDone); COPY_ALL(windSpeed); COPY_ALL(windDirection);
+        COPY_ALL(mz_FL); COPY_ALL(mz_FR); COPY_ALL(mz_RL); COPY_ALL(mz_RR);
+        COPY_ALL(fx_FL); COPY_ALL(fx_FR); COPY_ALL(fx_RL); COPY_ALL(fx_RR);
+        COPY_ALL(fy_FL); COPY_ALL(fy_FR); COPY_ALL(fy_RL); COPY_ALL(fy_RR);
+        COPY_ALL(slipRatio_FL); COPY_ALL(slipRatio_FR); COPY_ALL(slipRatio_RL); COPY_ALL(slipRatio_RR);
+        COPY_ALL(slipAngle_FL); COPY_ALL(slipAngle_FR); COPY_ALL(slipAngle_RL); COPY_ALL(slipAngle_RR);
+        COPY_ALL(tcinAction); COPY_ALL(absInAction);
+        COPY_ALL(suspensionDamage_FL); COPY_ALL(suspensionDamage_FR); COPY_ALL(suspensionDamage_RL); COPY_ALL(suspensionDamage_RR);
+        COPY_ALL(tyreTemp_FL); COPY_ALL(tyreTemp_FR); COPY_ALL(tyreTemp_RL); COPY_ALL(tyreTemp_RR);
+        COPY_ALL(waterTemp);
+        COPY_ALL(brakePressure_FL); COPY_ALL(brakePressure_FR); COPY_ALL(brakePressure_RL); COPY_ALL(brakePressure_RR);
+        COPY_ALL(padLife_FL); COPY_ALL(padLife_FR); COPY_ALL(padLife_RL); COPY_ALL(padLife_RR);
+        COPY_ALL(discLife_FL); COPY_ALL(discLife_FR); COPY_ALL(discLife_RL); COPY_ALL(discLife_RR);
+        COPY_ALL(kerbVibration); COPY_ALL(slipVibrations); COPY_ALL(gVibrations); COPY_ALL(absVibrations);
+        COPY_ALL(TC); COPY_ALL(TCCUT); COPY_ALL(EngineMap); COPY_ALL(ABS); COPY_ALL(exhaustTemperature);
+        COPY_ALL(isSetupMenuVisible); COPY_ALL(mainDisplayIndex); COPY_ALL(secondaryDisplyIndex);
+        COPY_ALL(fuelXLap); COPY_ALL(rainLights); COPY_ALL(flashingLights); COPY_ALL(lightsStage);
+        COPY_ALL(wiperLV); COPY_ALL(driverStintTotalTimeLeft); COPY_ALL(driverStintTimeLeft); COPY_ALL(rainTyres);
+        COPY_ALL(sessionIndex); COPY_ALL(usedFuel); COPY_ALL(deltaLapTime); COPY_ALL(iDeltaLapTime);
+        COPY_ALL(estimatedLapTime); COPY_ALL(iEstimatedLapTime); COPY_ALL(isDeltaPositive); COPY_ALL(iSplit);
+        COPY_ALL(isValidLap); COPY_ALL(fuelEstimatedLaps); COPY_ALL(trackStatus); COPY_ALL(missingMandatoryPits);
+        COPY_ALL(Clock); COPY_ALL(directionLightsLeft); COPY_ALL(directionLightsRight);
+        COPY_ALL(GlobalYellow); COPY_ALL(GlobalYellow1); COPY_ALL(GlobalYellow2); COPY_ALL(GlobalYellow3);
+        COPY_ALL(GlobalWhite); COPY_ALL(GlobalGreen); COPY_ALL(GlobalChequered); COPY_ALL(GlobalRed);
+        COPY_ALL(mfdTyreSet); COPY_ALL(mfdFuelToAdd); COPY_ALL(mfdTyrePressureLF); COPY_ALL(mfdTyrePressureRF);
+        COPY_ALL(mfdTyrePressureLR); COPY_ALL(mfdTyrePressureRR); COPY_ALL(trackGripStatus);
+        COPY_ALL(rainIntensity); COPY_ALL(rainIntensityIn10min); COPY_ALL(rainIntensityIn30min);
+        COPY_ALL(currentTyreSet); COPY_ALL(strategyTyreSet); COPY_ALL(gapAhead); COPY_ALL(gapBehind);
+        #undef COPY_ALL
+        return out;
+    }
+
+    #define ENSURE(vec) if (out.vec.empty()) out.vec = copy_vec_slice(src.vec, start, count)
+
+    for (const String& ch : channels) {
+        if (ch == "timestamp") { ENSURE(timestamp); continue; }
+        if (ch == "packetId_graphic" || ch == "packetId") { ENSURE(packetId_graphic); continue; }
+        if (ch == "iCurrentTime") { ENSURE(iCurrentTime); continue; }
+        if (ch == "iLastTime") { ENSURE(iLastTime); continue; }
+        if (ch == "iBestTime") { ENSURE(iBestTime); continue; }
+        if (ch == "normalizedCarPosition") { ENSURE(normalizedCarPosition); continue; }
+        if (ch == "distanceTraveled") { ENSURE(distanceTraveled); continue; }
+        if (ch == "replayTimeMultiplier") { ENSURE(replayTimeMultiplier); continue; }
+        if (ch == "numberOfLaps") { ENSURE(numberOfLaps); continue; }
+        if (ch == "completedLaps") { ENSURE(completedLaps); continue; }
+        if (ch == "currentTime") { ENSURE(currentTime); continue; }
+        if (ch == "lastTime") { ENSURE(lastTime); continue; }
+        if (ch == "bestTime") { ENSURE(bestTime); continue; }
+        if (ch == "split") { ENSURE(split); continue; }
+        if (ch == "tyreCompound") { ENSURE(tyreCompound); continue; }
+        if (ch == "packetId_physics") { ENSURE(packetId_physics); continue; }
+        if (ch == "gas") { ENSURE(gas); continue; }
+        if (ch == "brake") { ENSURE(brake); continue; }
+        if (ch == "fuel") { ENSURE(fuel); continue; }
+        if (ch == "gear") { ENSURE(gear); continue; }
+        if (ch == "rpms") { ENSURE(rpms); continue; }
+        if (ch == "steerAngle") { ENSURE(steerAngle); continue; }
+        if (ch == "steerVelo") { ENSURE(steerAngle); ENSURE(iCurrentTime); continue; }
+        if (ch == "speedKmh") { ENSURE(speedKmh); continue; }
+        if (ch == "isAIControlled") { ENSURE(isAIControlled); continue; }
+        if (ch == "gasBrakeCombined") { ENSURE(gas); ENSURE(brake); continue; }
+        if (ch == "velocity_x") { ENSURE(velocity_x); continue; }
+        if (ch == "velocity_y") { ENSURE(velocity_y); continue; }
+        if (ch == "velocity_z") { ENSURE(velocity_z); continue; }
+        if (ch == "accG_x") { ENSURE(accG_x); continue; }
+        if (ch == "accG_y") { ENSURE(accG_y); continue; }
+        if (ch == "accG_z") { ENSURE(accG_z); continue; }
+        if (ch == "wheelSlip_fl") { ENSURE(wheelSlip_fl); continue; }
+        if (ch == "wheelSlip_fr") { ENSURE(wheelSlip_fr); continue; }
+        if (ch == "wheelSlip_rl") { ENSURE(wheelSlip_rl); continue; }
+        if (ch == "wheelSlip_rr") { ENSURE(wheelSlip_rr); continue; }
+        if (ch == "wheelLoad_fl") { ENSURE(wheelLoad_fl); continue; }
+        if (ch == "wheelLoad_fr") { ENSURE(wheelLoad_fr); continue; }
+        if (ch == "wheelLoad_rl") { ENSURE(wheelLoad_rl); continue; }
+        if (ch == "wheelLoad_rr") { ENSURE(wheelLoad_rr); continue; }
+        if (ch == "wheelsPressure_fl") { ENSURE(wheelsPressure_fl); continue; }
+        if (ch == "wheelsPressure_fr") { ENSURE(wheelsPressure_fr); continue; }
+        if (ch == "wheelsPressure_rl") { ENSURE(wheelsPressure_rl); continue; }
+        if (ch == "wheelsPressure_rr") { ENSURE(wheelsPressure_rr); continue; }
+        if (ch == "wheelAngularSpeed_fl") { ENSURE(wheelAngularSpeed_fl); continue; }
+        if (ch == "wheelAngularSpeed_fr") { ENSURE(wheelAngularSpeed_fr); continue; }
+        if (ch == "wheelAngularSpeed_rl") { ENSURE(wheelAngularSpeed_rl); continue; }
+        if (ch == "wheelAngularSpeed_rr") { ENSURE(wheelAngularSpeed_rr); continue; }
+        if (ch == "tyreWear_fl") { ENSURE(tyreWear_fl); continue; }
+        if (ch == "tyreWear_fr") { ENSURE(tyreWear_fr); continue; }
+        if (ch == "tyreWear_rl") { ENSURE(tyreWear_rl); continue; }
+        if (ch == "tyreWear_rr") { ENSURE(tyreWear_rr); continue; }
+        if (ch == "tyreDirtyLevel_fl") { ENSURE(tyreDirtyLevel_fl); continue; }
+        if (ch == "tyreDirtyLevel_fr") { ENSURE(tyreDirtyLevel_fr); continue; }
+        if (ch == "tyreDirtyLevel_rl") { ENSURE(tyreDirtyLevel_rl); continue; }
+        if (ch == "tyreDirtyLevel_rr") { ENSURE(tyreDirtyLevel_rr); continue; }
+        if (ch == "tyreCoreTemperature_fl") { ENSURE(tyreCoreTemperature_fl); continue; }
+        if (ch == "tyreCoreTemperature_fr") { ENSURE(tyreCoreTemperature_fr); continue; }
+        if (ch == "tyreCoreTemperature_rl") { ENSURE(tyreCoreTemperature_rl); continue; }
+        if (ch == "tyreCoreTemperature_rr") { ENSURE(tyreCoreTemperature_rr); continue; }
+        if (ch == "camberDEG_fl") { ENSURE(camberRAD_fl); continue; }
+        if (ch == "camberDEG_fr") { ENSURE(camberRAD_fr); continue; }
+        if (ch == "camberDEG_rl") { ENSURE(camberRAD_rl); continue; }
+        if (ch == "camberDEG_rr") { ENSURE(camberRAD_rr); continue; }
+        if (ch == "suspensionTravel_fl") { ENSURE(suspensionTravel_fl); continue; }
+        if (ch == "suspensionTravel_fr") { ENSURE(suspensionTravel_fr); continue; }
+        if (ch == "suspensionTravel_rl") { ENSURE(suspensionTravel_rl); continue; }
+        if (ch == "suspensionTravel_rr") { ENSURE(suspensionTravel_rr); continue; }
+        if (ch == "damperVelocity_fl") { ENSURE(suspensionTravel_fl); ENSURE(iCurrentTime); continue; }
+        if (ch == "damperVelocity_fr") { ENSURE(suspensionTravel_fr); ENSURE(iCurrentTime); continue; }
+        if (ch == "damperVelocity_rl") { ENSURE(suspensionTravel_rl); ENSURE(iCurrentTime); continue; }
+        if (ch == "damperVelocity_rr") { ENSURE(suspensionTravel_rr); ENSURE(iCurrentTime); continue; }
+        if (ch == "brakeTemp_fl") { ENSURE(brakeTemp_fl); continue; }
+        if (ch == "brakeTemp_fr") { ENSURE(brakeTemp_fr); continue; }
+        if (ch == "brakeTemp_rl") { ENSURE(brakeTemp_rl); continue; }
+        if (ch == "brakeTemp_rr") { ENSURE(brakeTemp_rr); continue; }
+        if (ch == "tyreTempI_fl") { ENSURE(tyreTempI_fl); continue; }
+        if (ch == "tyreTempI_fr") { ENSURE(tyreTempI_fr); continue; }
+        if (ch == "tyreTempI_rl") { ENSURE(tyreTempI_rl); continue; }
+        if (ch == "tyreTempI_rr") { ENSURE(tyreTempI_rr); continue; }
+        if (ch == "tyreTempM_fl") { ENSURE(tyreTempM_fl); continue; }
+        if (ch == "tyreTempM_fr") { ENSURE(tyreTempM_fr); continue; }
+        if (ch == "tyreTempM_rl") { ENSURE(tyreTempM_rl); continue; }
+        if (ch == "tyreTempM_rr") { ENSURE(tyreTempM_rr); continue; }
+        if (ch == "tyreTempO_fl") { ENSURE(tyreTempO_fl); continue; }
+        if (ch == "tyreTempO_fr") { ENSURE(tyreTempO_fr); continue; }
+        if (ch == "tyreTempO_rl") { ENSURE(tyreTempO_rl); continue; }
+        if (ch == "tyreTempO_rr") { ENSURE(tyreTempO_rr); continue; }
+        if (ch == "drs") { ENSURE(drs); continue; }
+        if (ch == "tc") { ENSURE(tc); continue; }
+        if (ch == "heading") { ENSURE(heading); continue; }
+        if (ch == "pitch") { ENSURE(pitch); continue; }
+        if (ch == "roll") { ENSURE(roll); continue; }
+        if (ch == "cgHeight") { ENSURE(cgHeight); continue; }
+        if (ch == "pitLimiterOn") { ENSURE(pitLimiterOn); continue; }
+        if (ch == "abs") { ENSURE(abs); continue; }
+        if (ch == "kersCharge") { ENSURE(kersCharge); continue; }
+        if (ch == "kersInput") { ENSURE(kersInput); continue; }
+        if (ch == "autoShifterOn") { ENSURE(autoShifterOn); continue; }
+        if (ch == "rideHeight_f") { ENSURE(rideHeight_f); continue; }
+        if (ch == "rideHeight_r") { ENSURE(rideHeight_r); continue; }
+        if (ch == "turboBoost") { ENSURE(turboBoost); continue; }
+        if (ch == "ballast") { ENSURE(ballast); continue; }
+        if (ch == "airDensity") { ENSURE(airDensity); continue; }
+        if (ch == "airTemp") { ENSURE(airTemp); continue; }
+        if (ch == "roadTemp") { ENSURE(roadTemp); continue; }
+        if (ch == "localAngularVel_x") { ENSURE(localAngularVel_x); continue; }
+        if (ch == "localAngularVel_y") { ENSURE(localAngularVel_y); continue; }
+        if (ch == "localAngularVel_z") { ENSURE(localAngularVel_z); continue; }
+        if (ch == "finalFF") { ENSURE(finalFF); continue; }
+        if (ch == "performanceMeter") { ENSURE(performanceMeter); continue; }
+        if (ch == "engineBrake") { ENSURE(engineBrake); continue; }
+        if (ch == "ersRecoveryLevel") { ENSURE(ersRecoveryLevel); continue; }
+        if (ch == "ersPowerLevel") { ENSURE(ersPowerLevel); continue; }
+        if (ch == "ersHeatCharging") { ENSURE(ersHeatCharging); continue; }
+        if (ch == "ersIsCharging") { ENSURE(ersIsCharging); continue; }
+        if (ch == "kersCurrentKJ") { ENSURE(kersCurrentKJ); continue; }
+        if (ch == "drsAvailable") { ENSURE(drsAvailable); continue; }
+        if (ch == "drsEnabled") { ENSURE(drsEnabled); continue; }
+        if (ch == "clutch") { ENSURE(clutch); continue; }
+        if (ch == "brakeBias" || ch == "brakeBias_raw") { ENSURE(brakeBias); continue; }
+        if (ch == "localVelocity_x") { ENSURE(localVelocity_x); continue; }
+        if (ch == "localVelocity_y") { ENSURE(localVelocity_y); continue; }
+        if (ch == "localVelocity_z") { ENSURE(localVelocity_z); continue; }
+        if (ch == "chassisSlipAngle") { ENSURE(localVelocity_x); ENSURE(localVelocity_z); continue; }
+        if (ch == "carDamage_0") { ENSURE(carDamage_0); continue; }
+        if (ch == "carDamage_1") { ENSURE(carDamage_1); continue; }
+        if (ch == "carDamage_2") { ENSURE(carDamage_2); continue; }
+        if (ch == "carDamage_3") { ENSURE(carDamage_3); continue; }
+        if (ch == "carDamage_4") { ENSURE(carDamage_4); continue; }
+        if (ch == "numberOfTyresOut") { ENSURE(numberOfTyresOut); continue; }
+        if (ch == "status") { ENSURE(status); continue; }
+        if (ch == "session") { ENSURE(session); continue; }
+        if (ch == "position") { ENSURE(position); continue; }
+        if (ch == "sessionTimeLeft") { ENSURE(sessionTimeLeft); continue; }
+        if (ch == "isInPit") { ENSURE(isInPit); continue; }
+        if (ch == "currentSectorIndex") { ENSURE(currentSectorIndex); continue; }
+        if (ch == "lastSectorTime") { ENSURE(lastSectorTime); continue; }
+        if (ch == "carCoordinates_x") { ENSURE(carCoordinates_x); continue; }
+        if (ch == "carCoordinates_y") { ENSURE(carCoordinates_y); continue; }
+        if (ch == "carCoordinates_z") { ENSURE(carCoordinates_z); continue; }
+        if (ch == "penaltyTime") { ENSURE(penaltyTime); continue; }
+        if (ch == "flag") { ENSURE(flag); continue; }
+        if (ch == "idealLineOn") { ENSURE(idealLineOn); continue; }
+        if (ch == "isInPitLane") { ENSURE(isInPitLane); continue; }
+        if (ch == "surfaceGrip") { ENSURE(surfaceGrip); continue; }
+        if (ch == "mandatoryPitDone") { ENSURE(mandatoryPitDone); continue; }
+        if (ch == "windSpeed") { ENSURE(windSpeed); continue; }
+        if (ch == "windDirection") { ENSURE(windDirection); continue; }
+        if (ch == "mz_FL") { ENSURE(mz_FL); continue; }
+        if (ch == "mz_FR") { ENSURE(mz_FR); continue; }
+        if (ch == "mz_RL") { ENSURE(mz_RL); continue; }
+        if (ch == "mz_RR") { ENSURE(mz_RR); continue; }
+        if (ch == "fx_FL") { ENSURE(fx_FL); continue; }
+        if (ch == "fx_FR") { ENSURE(fx_FR); continue; }
+        if (ch == "fx_RL") { ENSURE(fx_RL); continue; }
+        if (ch == "fx_RR") { ENSURE(fx_RR); continue; }
+        if (ch == "fy_FL") { ENSURE(fy_FL); continue; }
+        if (ch == "fy_FR") { ENSURE(fy_FR); continue; }
+        if (ch == "fy_RL") { ENSURE(fy_RL); continue; }
+        if (ch == "fy_RR") { ENSURE(fy_RR); continue; }
+        if (ch == "slipRatio_FL") { ENSURE(slipRatio_FL); continue; }
+        if (ch == "slipRatio_FR") { ENSURE(slipRatio_FR); continue; }
+        if (ch == "slipRatio_RL") { ENSURE(slipRatio_RL); continue; }
+        if (ch == "slipRatio_RR") { ENSURE(slipRatio_RR); continue; }
+        if (ch == "peakSlipRatio") { ENSURE(slipRatio_FL); ENSURE(slipRatio_FR); ENSURE(slipRatio_RL); ENSURE(slipRatio_RR); ENSURE(speedKmh); continue; }
+        if (ch == "slipAngle_FL") { ENSURE(slipAngle_FL); continue; }
+        if (ch == "slipAngle_FR") { ENSURE(slipAngle_FR); continue; }
+        if (ch == "slipAngle_RL") { ENSURE(slipAngle_RL); continue; }
+        if (ch == "slipAngle_RR") { ENSURE(slipAngle_RR); continue; }
+        if (ch == "understeerAngle") { ENSURE(slipAngle_FL); ENSURE(slipAngle_FR); ENSURE(slipAngle_RL); ENSURE(slipAngle_RR); ENSURE(speedKmh); continue; }
+        if (ch == "tcinAction") { ENSURE(tcinAction); continue; }
+        if (ch == "absInAction") { ENSURE(absInAction); continue; }
+        if (ch == "suspensionDamage_FL") { ENSURE(suspensionDamage_FL); continue; }
+        if (ch == "suspensionDamage_FR") { ENSURE(suspensionDamage_FR); continue; }
+        if (ch == "suspensionDamage_RL") { ENSURE(suspensionDamage_RL); continue; }
+        if (ch == "suspensionDamage_RR") { ENSURE(suspensionDamage_RR); continue; }
+        if (ch == "tyreTemp_FL") { ENSURE(tyreTemp_FL); continue; }
+        if (ch == "tyreTemp_FR") { ENSURE(tyreTemp_FR); continue; }
+        if (ch == "tyreTemp_RL") { ENSURE(tyreTemp_RL); continue; }
+        if (ch == "tyreTemp_RR") { ENSURE(tyreTemp_RR); continue; }
+        if (ch == "waterTemp") { ENSURE(waterTemp); continue; }
+        if (ch == "brakePressure_FL") { ENSURE(brakePressure_FL); continue; }
+        if (ch == "brakePressure_FR") { ENSURE(brakePressure_FR); continue; }
+        if (ch == "brakePressure_RL") { ENSURE(brakePressure_RL); continue; }
+        if (ch == "brakePressure_RR") { ENSURE(brakePressure_RR); continue; }
+        if (ch == "padLife_FL") { ENSURE(padLife_FL); continue; }
+        if (ch == "padLife_FR") { ENSURE(padLife_FR); continue; }
+        if (ch == "padLife_RL") { ENSURE(padLife_RL); continue; }
+        if (ch == "padLife_RR") { ENSURE(padLife_RR); continue; }
+        if (ch == "discLife_FL") { ENSURE(discLife_FL); continue; }
+        if (ch == "discLife_FR") { ENSURE(discLife_FR); continue; }
+        if (ch == "discLife_RL") { ENSURE(discLife_RL); continue; }
+        if (ch == "discLife_RR") { ENSURE(discLife_RR); continue; }
+        if (ch == "kerbVibration") { ENSURE(kerbVibration); continue; }
+        if (ch == "slipVibrations") { ENSURE(slipVibrations); continue; }
+        if (ch == "gVibrations") { ENSURE(gVibrations); continue; }
+        if (ch == "absVibrations") { ENSURE(absVibrations); continue; }
+        if (ch == "TC") { ENSURE(TC); continue; }
+        if (ch == "TCCUT") { ENSURE(TCCUT); continue; }
+        if (ch == "EngineMap") { ENSURE(EngineMap); continue; }
+        if (ch == "ABS") { ENSURE(ABS); continue; }
+        if (ch == "exhaustTemperature") { ENSURE(exhaustTemperature); continue; }
+        if (ch == "fuelXLap") { ENSURE(fuelXLap); continue; }
+        if (ch == "usedFuel") { ENSURE(usedFuel); continue; }
+        if (ch == "iDeltaLapTime") { ENSURE(iDeltaLapTime); continue; }
+        if (ch == "iEstimatedLapTime") { ENSURE(iEstimatedLapTime); continue; }
+        if (ch == "isDeltaPositive") { ENSURE(isDeltaPositive); continue; }
+        if (ch == "isValidLap") { ENSURE(isValidLap); continue; }
+        if (ch == "fuelEstimatedLaps") { ENSURE(fuelEstimatedLaps); continue; }
+        if (ch == "rainIntensity") { ENSURE(rainIntensity); continue; }
+        if (ch == "trackGripStatus") { ENSURE(trackGripStatus); continue; }
+    }
+
+    #undef ENSURE
+    return out;
+}
+
+Variant ACCProvider::_extract_channel_slice(const ACC_LapDataChannels& c, const String& ch, size_t emit_offset, size_t emit_count, const ACC_SPageStatic& stat, double spm) const {
+    if (spm <= 0.0) spm = samples_per_meter;
+    int deriv_win = std::max(3, (int)(5.0 * spm));
+    if (deriv_win % 2 == 0) deriv_win += 1;
+
+    #define FLT(vec) return to_float_array_slice(c.vec, emit_offset, emit_count)
+    #define INTV(vec) return to_int_array_slice(c.vec, emit_offset, emit_count)
+    #define STRV(vec) return to_string_array_slice(c.vec, emit_offset, emit_count)
+
+    if (ch == "timestamp") FLT(timestamp);
+    if (ch == "packetId_graphic" || ch == "packetId") INTV(packetId_graphic);
+    if (ch == "iCurrentTime") INTV(iCurrentTime);
+    if (ch == "iLastTime") INTV(iLastTime);
+    if (ch == "iBestTime") INTV(iBestTime);
+    if (ch == "normalizedCarPosition") FLT(normalizedCarPosition);
+    if (ch == "distanceTraveled") FLT(distanceTraveled);
+    if (ch == "replayTimeMultiplier") FLT(replayTimeMultiplier);
+    if (ch == "numberOfLaps") INTV(numberOfLaps);
+    if (ch == "completedLaps") INTV(completedLaps);
+    if (ch == "currentTime") STRV(currentTime);
+    if (ch == "lastTime") STRV(lastTime);
+    if (ch == "bestTime") STRV(bestTime);
+    if (ch == "split") STRV(split);
+    if (ch == "tyreCompound") STRV(tyreCompound);
+    if (ch == "packetId_physics") INTV(packetId_physics);
+    if (ch == "gas") FLT(gas);
+    if (ch == "brake") FLT(brake);
+    if (ch == "fuel") FLT(fuel);
+    if (ch == "gear") INTV(gear);
+    if (ch == "rpms") INTV(rpms);
+    if (ch == "steerAngle") FLT(steerAngle);
+    if (ch == "steerVelo") return trim_float_head(calc_derivative(c.steerAngle, c.iCurrentTime, deriv_win, 1.0f), (int)emit_offset);
+    if (ch == "speedKmh") FLT(speedKmh);
+    if (ch == "isAIControlled") INTV(isAIControlled);
+    if (ch == "gasBrakeCombined") {
+        PackedFloat32Array out;
+        size_t avail = std::min(c.gas.size(), c.brake.size());
+        if (emit_offset < avail) {
+            size_t n = std::min(emit_count, avail - emit_offset);
+            out.resize(n);
+            float* ptr = out.ptrw();
+            for (size_t i = 0; i < n; ++i) ptr[i] = c.gas[emit_offset + i] - c.brake[emit_offset + i];
+        }
+        return out;
+    }
+    if (ch == "velocity_x") FLT(velocity_x);
+    if (ch == "velocity_y") FLT(velocity_y);
+    if (ch == "velocity_z") FLT(velocity_z);
+    if (ch == "accG_x") FLT(accG_x);
+    if (ch == "accG_y") FLT(accG_y);
+    if (ch == "accG_z") FLT(accG_z);
+    if (ch == "wheelSlip_fl") FLT(wheelSlip_fl);
+    if (ch == "wheelSlip_fr") FLT(wheelSlip_fr);
+    if (ch == "wheelSlip_rl") FLT(wheelSlip_rl);
+    if (ch == "wheelSlip_rr") FLT(wheelSlip_rr);
+    if (ch == "wheelLoad_fl") FLT(wheelLoad_fl);
+    if (ch == "wheelLoad_fr") FLT(wheelLoad_fr);
+    if (ch == "wheelLoad_rl") FLT(wheelLoad_rl);
+    if (ch == "wheelLoad_rr") FLT(wheelLoad_rr);
+    if (ch == "wheelsPressure_fl") FLT(wheelsPressure_fl);
+    if (ch == "wheelsPressure_fr") FLT(wheelsPressure_fr);
+    if (ch == "wheelsPressure_rl") FLT(wheelsPressure_rl);
+    if (ch == "wheelsPressure_rr") FLT(wheelsPressure_rr);
+    if (ch == "wheelAngularSpeed_fl") FLT(wheelAngularSpeed_fl);
+    if (ch == "wheelAngularSpeed_fr") FLT(wheelAngularSpeed_fr);
+    if (ch == "wheelAngularSpeed_rl") FLT(wheelAngularSpeed_rl);
+    if (ch == "wheelAngularSpeed_rr") FLT(wheelAngularSpeed_rr);
+    if (ch == "tyreWear_fl") FLT(tyreWear_fl);
+    if (ch == "tyreWear_fr") FLT(tyreWear_fr);
+    if (ch == "tyreWear_rl") FLT(tyreWear_rl);
+    if (ch == "tyreWear_rr") FLT(tyreWear_rr);
+    if (ch == "tyreDirtyLevel_fl") FLT(tyreDirtyLevel_fl);
+    if (ch == "tyreDirtyLevel_fr") FLT(tyreDirtyLevel_fr);
+    if (ch == "tyreDirtyLevel_rl") FLT(tyreDirtyLevel_rl);
+    if (ch == "tyreDirtyLevel_rr") FLT(tyreDirtyLevel_rr);
+    if (ch == "tyreCoreTemperature_fl") FLT(tyreCoreTemperature_fl);
+    if (ch == "tyreCoreTemperature_fr") FLT(tyreCoreTemperature_fr);
+    if (ch == "tyreCoreTemperature_rl") FLT(tyreCoreTemperature_rl);
+    if (ch == "tyreCoreTemperature_rr") FLT(tyreCoreTemperature_rr);
+    if (ch == "camberDEG_fl") FLT(camberRAD_fl);
+    if (ch == "camberDEG_fr") FLT(camberRAD_fr);
+    if (ch == "camberDEG_rl") FLT(camberRAD_rl);
+    if (ch == "camberDEG_rr") FLT(camberRAD_rr);
+    if (ch == "suspensionTravel_fl") FLT(suspensionTravel_fl);
+    if (ch == "suspensionTravel_fr") FLT(suspensionTravel_fr);
+    if (ch == "suspensionTravel_rl") FLT(suspensionTravel_rl);
+    if (ch == "suspensionTravel_rr") FLT(suspensionTravel_rr);
+    if (ch == "damperVelocity_fl") return trim_float_head(calc_derivative(c.suspensionTravel_fl, c.iCurrentTime, deriv_win, 1.0f), (int)emit_offset);
+    if (ch == "damperVelocity_fr") return trim_float_head(calc_derivative(c.suspensionTravel_fr, c.iCurrentTime, deriv_win, 1.0f), (int)emit_offset);
+    if (ch == "damperVelocity_rl") return trim_float_head(calc_derivative(c.suspensionTravel_rl, c.iCurrentTime, deriv_win, 1.0f), (int)emit_offset);
+    if (ch == "damperVelocity_rr") return trim_float_head(calc_derivative(c.suspensionTravel_rr, c.iCurrentTime, deriv_win, 1.0f), (int)emit_offset);
+    if (ch == "brakeTemp_fl") FLT(brakeTemp_fl);
+    if (ch == "brakeTemp_fr") FLT(brakeTemp_fr);
+    if (ch == "brakeTemp_rl") FLT(brakeTemp_rl);
+    if (ch == "brakeTemp_rr") FLT(brakeTemp_rr);
+    if (ch == "tyreTempI_fl") FLT(tyreTempI_fl);
+    if (ch == "tyreTempI_fr") FLT(tyreTempI_fr);
+    if (ch == "tyreTempI_rl") FLT(tyreTempI_rl);
+    if (ch == "tyreTempI_rr") FLT(tyreTempI_rr);
+    if (ch == "tyreTempM_fl") FLT(tyreTempM_fl);
+    if (ch == "tyreTempM_fr") FLT(tyreTempM_fr);
+    if (ch == "tyreTempM_rl") FLT(tyreTempM_rl);
+    if (ch == "tyreTempM_rr") FLT(tyreTempM_rr);
+    if (ch == "tyreTempO_fl") FLT(tyreTempO_fl);
+    if (ch == "tyreTempO_fr") FLT(tyreTempO_fr);
+    if (ch == "tyreTempO_rl") FLT(tyreTempO_rl);
+    if (ch == "tyreTempO_rr") FLT(tyreTempO_rr);
+    if (ch == "drs") FLT(drs);
+    if (ch == "tc") FLT(tc);
+    if (ch == "heading") FLT(heading);
+    if (ch == "pitch") FLT(pitch);
+    if (ch == "roll") FLT(roll);
+    if (ch == "cgHeight") FLT(cgHeight);
+    if (ch == "pitLimiterOn") INTV(pitLimiterOn);
+    if (ch == "abs") FLT(abs);
+    if (ch == "kersCharge") FLT(kersCharge);
+    if (ch == "kersInput") FLT(kersInput);
+    if (ch == "autoShifterOn") INTV(autoShifterOn);
+    if (ch == "rideHeight_f") FLT(rideHeight_f);
+    if (ch == "rideHeight_r") FLT(rideHeight_r);
+    if (ch == "turboBoost") FLT(turboBoost);
+    if (ch == "ballast") FLT(ballast);
+    if (ch == "airDensity") FLT(airDensity);
+    if (ch == "airTemp") FLT(airTemp);
+    if (ch == "roadTemp") FLT(roadTemp);
+    if (ch == "localAngularVel_x") FLT(localAngularVel_x);
+    if (ch == "localAngularVel_y") FLT(localAngularVel_y);
+    if (ch == "localAngularVel_z") FLT(localAngularVel_z);
+    if (ch == "finalFF") FLT(finalFF);
+    if (ch == "performanceMeter") FLT(performanceMeter);
+    if (ch == "engineBrake") INTV(engineBrake);
+    if (ch == "ersRecoveryLevel") INTV(ersRecoveryLevel);
+    if (ch == "ersPowerLevel") INTV(ersPowerLevel);
+    if (ch == "ersHeatCharging") INTV(ersHeatCharging);
+    if (ch == "ersIsCharging") INTV(ersIsCharging);
+    if (ch == "kersCurrentKJ") FLT(kersCurrentKJ);
+    if (ch == "drsAvailable") INTV(drsAvailable);
+    if (ch == "drsEnabled") INTV(drsEnabled);
+    if (ch == "clutch") FLT(clutch);
+    if (ch == "brakeBias_raw") FLT(brakeBias);
+    if (ch == "brakeBias") {
+        String car_model = wchar_to_gdstring(stat.carModel, 33);
+        return to_float_array_slice(c.brakeBias, emit_offset, emit_count, 1.0f, get_acc_bbias_offset(car_model));
+    }
+    if (ch == "localVelocity_x") FLT(localVelocity_x);
+    if (ch == "localVelocity_y") FLT(localVelocity_y);
+    if (ch == "localVelocity_z") FLT(localVelocity_z);
+    if (ch == "chassisSlipAngle") return trim_float_head(calc_chassis_slip_angle(c.localVelocity_x, c.localVelocity_z), (int)emit_offset);
+    if (ch == "carDamage_0") FLT(carDamage_0);
+    if (ch == "carDamage_1") FLT(carDamage_1);
+    if (ch == "carDamage_2") FLT(carDamage_2);
+    if (ch == "carDamage_3") FLT(carDamage_3);
+    if (ch == "carDamage_4") FLT(carDamage_4);
+    if (ch == "numberOfTyresOut") INTV(numberOfTyresOut);
+    if (ch == "status") INTV(status);
+    if (ch == "session") INTV(session);
+    if (ch == "position") INTV(position);
+    if (ch == "sessionTimeLeft") FLT(sessionTimeLeft);
+    if (ch == "isInPit") INTV(isInPit);
+    if (ch == "currentSectorIndex") INTV(currentSectorIndex);
+    if (ch == "lastSectorTime") INTV(lastSectorTime);
+    if (ch == "carCoordinates_x") FLT(carCoordinates_x);
+    if (ch == "carCoordinates_y") FLT(carCoordinates_y);
+    if (ch == "carCoordinates_z") FLT(carCoordinates_z);
+    if (ch == "penaltyTime") FLT(penaltyTime);
+    if (ch == "flag") INTV(flag);
+    if (ch == "idealLineOn") INTV(idealLineOn);
+    if (ch == "isInPitLane") INTV(isInPitLane);
+    if (ch == "surfaceGrip") FLT(surfaceGrip);
+    if (ch == "mandatoryPitDone") INTV(mandatoryPitDone);
+    if (ch == "windSpeed") FLT(windSpeed);
+    if (ch == "windDirection") FLT(windDirection);
+
+    if (ch == "mz_FL") FLT(mz_FL);
+    if (ch == "mz_FR") FLT(mz_FR);
+    if (ch == "mz_RL") FLT(mz_RL);
+    if (ch == "mz_RR") FLT(mz_RR);
+    if (ch == "fx_FL") FLT(fx_FL);
+    if (ch == "fx_FR") FLT(fx_FR);
+    if (ch == "fx_RL") FLT(fx_RL);
+    if (ch == "fx_RR") FLT(fx_RR);
+    if (ch == "fy_FL") FLT(fy_FL);
+    if (ch == "fy_FR") FLT(fy_FR);
+    if (ch == "fy_RL") FLT(fy_RL);
+    if (ch == "fy_RR") FLT(fy_RR);
+    if (ch == "slipRatio_FL") FLT(slipRatio_FL);
+    if (ch == "slipRatio_FR") FLT(slipRatio_FR);
+    if (ch == "slipRatio_RL") FLT(slipRatio_RL);
+    if (ch == "slipRatio_RR") FLT(slipRatio_RR);
+    if (ch == "peakSlipRatio") {
+        PackedFloat32Array sr_fl = to_float_array(c.slipRatio_FL);
+        PackedFloat32Array sr_fr = to_float_array(c.slipRatio_FR);
+        PackedFloat32Array sr_rl = to_float_array(c.slipRatio_RL);
+        PackedFloat32Array sr_rr = to_float_array(c.slipRatio_RR);
+        return trim_float_head(calc_peak_slip_ratio(sr_fl, sr_fr, sr_rl, sr_rr, c.speedKmh), (int)emit_offset);
+    }
+    if (ch == "slipAngle_FL") FLT(slipAngle_FL);
+    if (ch == "slipAngle_FR") FLT(slipAngle_FR);
+    if (ch == "slipAngle_RL") FLT(slipAngle_RL);
+    if (ch == "slipAngle_RR") FLT(slipAngle_RR);
+    if (ch == "understeerAngle") {
+        int balance_win = std::max(3, (int)std::round(2.0 * spm));
+        if (balance_win % 2 == 0) balance_win += 1;
+        PackedFloat32Array sfl = to_float_array(c.slipAngle_FL);
+        PackedFloat32Array sfr = to_float_array(c.slipAngle_FR);
+        PackedFloat32Array srl = to_float_array(c.slipAngle_RL);
+        PackedFloat32Array srr = to_float_array(c.slipAngle_RR);
+        return trim_float_head(calc_understeer_angle(sfl, sfr, srl, srr, c.speedKmh, balance_win), (int)emit_offset);
+    }
+    if (ch == "tcinAction") INTV(tcinAction);
+    if (ch == "absInAction") INTV(absInAction);
+    if (ch == "suspensionDamage_FL") FLT(suspensionDamage_FL);
+    if (ch == "suspensionDamage_FR") FLT(suspensionDamage_FR);
+    if (ch == "suspensionDamage_RL") FLT(suspensionDamage_RL);
+    if (ch == "suspensionDamage_RR") FLT(suspensionDamage_RR);
+    if (ch == "tyreTemp_FL") FLT(tyreTemp_FL);
+    if (ch == "tyreTemp_FR") FLT(tyreTemp_FR);
+    if (ch == "tyreTemp_RL") FLT(tyreTemp_RL);
+    if (ch == "tyreTemp_RR") FLT(tyreTemp_RR);
+    if (ch == "waterTemp") FLT(waterTemp);
+    if (ch == "brakePressure_FL" || ch == "brakePressure_FR" || ch == "brakePressure_RL" || ch == "brakePressure_RR") {
+        String car_model = wchar_to_gdstring(stat.carModel, 33);
+        bool is_front = (ch == "brakePressure_FL" || ch == "brakePressure_FR");
+        float mult = get_acc_bpressure_multiplier(car_model, is_front) * 10.0f;
+        if (ch == "brakePressure_FL") return to_float_array_slice(c.brakePressure_FL, emit_offset, emit_count, mult);
+        if (ch == "brakePressure_FR") return to_float_array_slice(c.brakePressure_FR, emit_offset, emit_count, mult);
+        if (ch == "brakePressure_RL") return to_float_array_slice(c.brakePressure_RL, emit_offset, emit_count, mult);
+        return to_float_array_slice(c.brakePressure_RR, emit_offset, emit_count, mult);
+    }
+    if (ch == "padLife_FL") FLT(padLife_FL);
+    if (ch == "padLife_FR") FLT(padLife_FR);
+    if (ch == "padLife_RL") FLT(padLife_RL);
+    if (ch == "padLife_RR") FLT(padLife_RR);
+    if (ch == "discLife_FL") FLT(discLife_FL);
+    if (ch == "discLife_FR") FLT(discLife_FR);
+    if (ch == "discLife_RL") FLT(discLife_RL);
+    if (ch == "discLife_RR") FLT(discLife_RR);
+    if (ch == "kerbVibration") FLT(kerbVibration);
+    if (ch == "slipVibrations") FLT(slipVibrations);
+    if (ch == "gVibrations") FLT(gVibrations);
+    if (ch == "absVibrations") FLT(absVibrations);
+    if (ch == "TC") INTV(TC);
+    if (ch == "TCCUT") INTV(TCCUT);
+    if (ch == "EngineMap") INTV(EngineMap);
+    if (ch == "ABS") INTV(ABS);
+    if (ch == "exhaustTemperature") FLT(exhaustTemperature);
+    if (ch == "fuelXLap") FLT(fuelXLap);
+    if (ch == "usedFuel") FLT(usedFuel);
+    if (ch == "iDeltaLapTime") INTV(iDeltaLapTime);
+    if (ch == "iEstimatedLapTime") INTV(iEstimatedLapTime);
+    if (ch == "isDeltaPositive") INTV(isDeltaPositive);
+    if (ch == "isValidLap") INTV(isValidLap);
+    if (ch == "fuelEstimatedLaps") FLT(fuelEstimatedLaps);
+    if (ch == "rainIntensity") INTV(rainIntensity);
+    if (ch == "trackGripStatus") INTV(trackGripStatus);
+
+    #undef STRV
+    #undef INTV
+    #undef FLT
+    return Variant();
+}
+
+Dictionary ACCProvider::get_live_lap_delta(int64_t expected_gen, int expected_lap_index, int from_index, const PackedStringArray& channels) {
+    Dictionary res;
+    if (!is_connected_flag || !is_logging.load()) {
+        res["status"] = "idle";
+        res["session_gen"] = live_session_gen.load();
+        res["lap_index"] = -1;
+        res["next_index"] = 0;
+        res["overwrite_count"] = 0;
+        res["channels"] = Dictionary();
+        return res;
+    }
+
+    // resolve channel names before locking
+    std::vector<String> requested_keys;
+    std::vector<String> resolved_names;
+    bool has_windowed = channels.is_empty();
+    requested_keys.reserve(channels.size());
+    resolved_names.reserve(channels.size());
+    for (int i = 0; i < channels.size(); ++i) {
+        String key = channels[i];
+        String internal = get_internal_channel_name(key);
+        requested_keys.push_back(key);
+        resolved_names.push_back(internal);
+        if (_is_windowed_channel(internal)) has_windowed = true;
+    }
+
+    double spm = samples_per_meter;
+    int deriv_half = std::max(3, (int)(5.0 * spm)) / 2 + 1;
+    int balance_half = std::max(3, (int)std::round(2.0 * spm)) / 2;
+    int tail_margin = std::max(deriv_half, balance_half) + 1;
+
+    ACC_LapDataChannels slice;
+    ACC_SPageStatic static_copy{};
+    int64_t cur_gen = 0;
+    int cur_lap_idx = -1;
+    int total_samples = 0;
+    int overwrite_count = 0;
+    size_t emit_offset = 0;
+    size_t emit_count = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(data_mutex);
+        cur_gen = live_session_gen.load();
+        cur_lap_idx = (int)sessions_data.size() - 1;
+
+        if (expected_gen >= 0 && cur_gen != expected_gen) {
+            res["status"] = "session_reset";
+            res["session_gen"] = cur_gen;
+            res["lap_index"] = cur_lap_idx;
+            res["next_index"] = 0;
+            res["overwrite_count"] = 0;
+            res["channels"] = Dictionary();
+            return res;
+        }
+
+        if (cur_lap_idx < 0 || !sessions_data[cur_lap_idx]) {
+            res["status"] = "idle";
+            res["session_gen"] = cur_gen;
+            res["lap_index"] = -1;
+            res["next_index"] = 0;
+            res["overwrite_count"] = 0;
+            res["channels"] = Dictionary();
+            return res;
+        }
+
+        if (expected_lap_index >= 0 && cur_lap_idx != expected_lap_index) {
+            res["status"] = "lap_changed";
+            res["session_gen"] = cur_gen;
+            res["lap_index"] = cur_lap_idx;
+            res["next_index"] = 0;
+            res["overwrite_count"] = 0;
+            res["channels"] = Dictionary();
+            return res;
+        }
+
+        const ACC_LapDataChannels& lap = *sessions_data[cur_lap_idx];
+        total_samples = (int)lap.timestamp.size();
+        if (from_index > total_samples) {
+            res["status"] = "lap_changed";
+            res["session_gen"] = cur_gen;
+            res["lap_index"] = cur_lap_idx;
+            res["next_index"] = 0;
+            res["overwrite_count"] = 0;
+            res["channels"] = Dictionary();
+            return res;
+        }
+        int clamped_from = std::max(0, from_index);
+
+        if (total_samples <= clamped_from) {
+            res["status"] = "ok";
+            res["session_gen"] = cur_gen;
+            res["lap_index"] = cur_lap_idx;
+            res["next_index"] = total_samples;
+            res["overwrite_count"] = 0;
+            res["channels"] = Dictionary();
+            return res;
+        }
+
+        overwrite_count = has_windowed ? std::min(clamped_from, tail_margin) : 0;
+        int emit_start = clamped_from - overwrite_count;
+        int copy_start = has_windowed ? std::max(0, emit_start - tail_margin) : emit_start;
+        size_t copy_count = (size_t)(total_samples - copy_start);
+        emit_offset = (size_t)(emit_start - copy_start);
+        emit_count = (size_t)(total_samples - emit_start);
+
+        slice = _copy_lap_slice(lap, (size_t)copy_start, copy_count, resolved_names);
+        if (dataStatic) static_copy = *dataStatic;
+    }
+
+    apply_math_conversions_in_place(slice);
+
+    Dictionary out_channels;
+    if (resolved_names.empty()) {
+        Dictionary full = _lap_to_dict(slice, static_copy, spm);
+        if (emit_offset > 0) {
+            Array keys = full.keys();
+            for (int i = 0; i < keys.size(); ++i) {
+                Variant k = keys[i];
+                Variant v = full[k];
+                if (v.get_type() == Variant::PACKED_FLOAT32_ARRAY) {
+                    out_channels[k] = trim_float_head(v, (int)emit_offset);
+                } else if (v.get_type() == Variant::PACKED_INT32_ARRAY) {
+                    PackedInt32Array src_arr = v;
+                    PackedInt32Array dst_arr;
+                    if ((int)emit_offset < src_arr.size()) {
+                        int n = src_arr.size() - (int)emit_offset;
+                        dst_arr.resize(n);
+                        std::memcpy(dst_arr.ptrw(), src_arr.ptr() + emit_offset, n * sizeof(int32_t));
+                    }
+                    out_channels[k] = dst_arr;
+                } else if (v.get_type() == Variant::PACKED_STRING_ARRAY) {
+                    PackedStringArray src_arr = v;
+                    PackedStringArray dst_arr;
+                    if ((int)emit_offset < src_arr.size()) {
+                        int n = src_arr.size() - (int)emit_offset;
+                        dst_arr.resize(n);
+                        for (int j = 0; j < n; ++j) dst_arr[j] = src_arr[(int)emit_offset + j];
+                    }
+                    out_channels[k] = dst_arr;
+                } else if (v.get_type() == Variant::ARRAY) {
+                    Array src_arr = v;
+                    Array dst_arr;
+                    for (int j = (int)emit_offset; j < src_arr.size(); ++j) dst_arr.push_back(src_arr[j]);
+                    out_channels[k] = dst_arr;
+                }
+            }
+        } else {
+            out_channels = full;
+        }
+    } else {
+        for (size_t i = 0; i < resolved_names.size(); ++i) {
+            Variant v = _extract_channel_slice(slice, resolved_names[i], emit_offset, emit_count, static_copy, spm);
+            if (v.get_type() != Variant::NIL) {
+                out_channels[requested_keys[i]] = v;
+            }
+        }
+    }
+
+    res["status"] = "ok";
+    res["session_gen"] = cur_gen;
+    res["lap_index"] = cur_lap_idx;
+    res["next_index"] = total_samples;
+    res["overwrite_count"] = overwrite_count;
+    res["channels"] = out_channels;
+    return res;
+}
+
+Dictionary ACCProvider::get_live_session_metadata() {
+    if (!is_connected_flag) return Dictionary();
+
+    std::vector<std::shared_ptr<ACC_LapDataChannels>> completed_ptrs;
+    ACC_LapDataChannels active_copy;
+    bool has_active = false;
+    ACC_SPageStatic static_copy{};
+    int64_t cur_gen = 0;
+    int session_type = -1;
+
+    {
+        std::lock_guard<std::mutex> lock(data_mutex);
+        cur_gen = live_session_gen.load();
+        if (dataStatic) static_copy = *dataStatic;
+        if (dataGraphic) session_type = dataGraphic->session;
+
+        if (!sessions_data.empty()) {
+            size_t n = sessions_data.size();
+            if (n > 1) {
+                completed_ptrs.assign(sessions_data.begin(), sessions_data.end() - 1);
+            }
+            if (sessions_data.back()) {
+                const auto& src = *sessions_data.back();
+                active_copy.timestamp = src.timestamp;
+                active_copy.speedKmh = src.speedKmh;
+                active_copy.gas = src.gas;
+                active_copy.brake = src.brake;
+                active_copy.normalizedCarPosition = src.normalizedCarPosition;
+                active_copy.currentSectorIndex = src.currentSectorIndex;
+                active_copy.lastSectorTime = src.lastSectorTime;
+                active_copy.iCurrentTime = src.iCurrentTime;
+                active_copy.iLastTime = src.iLastTime;
+                active_copy.fuel = src.fuel;
+                active_copy.isValidLap = src.isValidLap;
+                active_copy.penaltyTime = src.penaltyTime;
+                active_copy.flag = src.flag;
+                active_copy.isInPitLane = src.isInPitLane;
+                active_copy.session = src.session;
+                has_active = true;
+            }
+        }
+    }
+
+    std::vector<LapSummary> all_summaries;
+    {
+        std::lock_guard<std::mutex> slock(live_summary_mutex);
+        if (live_summaries_gen != cur_gen || live_lap_summaries.size() > completed_ptrs.size()) {
+            live_summaries_gen = cur_gen;
+            live_lap_summaries.clear();
+        }
+
+        for (size_t i = live_lap_summaries.size(); i < completed_ptrs.size(); ++i) {
+            if (completed_ptrs[i] && !completed_ptrs[i]->speedKmh.empty()) {
+                live_lap_summaries.push_back(_summarize_lap(*completed_ptrs[i]));
+            } else {
+                live_lap_summaries.push_back(LapSummary());
+            }
+        }
+
+        all_summaries = live_lap_summaries;
+    }
+
+    bool pushed_active = false;
+    if (has_active && !active_copy.speedKmh.empty()) {
+        all_summaries.push_back(_summarize_lap(active_copy));
+        pushed_active = true;
+        if (!active_copy.session.empty()) session_type = active_copy.session[0];
+    } else if (!completed_ptrs.empty() && completed_ptrs[0] && !completed_ptrs[0]->session.empty()) {
+        session_type = completed_ptrs[0]->session[0];
+    }
+
+    Dictionary meta = _build_session_metadata(static_copy, all_summaries.size(), session_type, all_summaries);
+    meta["is_live"] = true;
+    meta["session_gen"] = cur_gen;
+    meta["active_lap_index"] = pushed_active ? (int)all_summaries.size() - 1 : -1;
+    return meta;
+}
+
+Dictionary ACCProvider::get_live_lap_stats(int lap_index) {
+    Dictionary meta = get_live_session_metadata();
+    if (!meta.has("laps")) return Dictionary();
+    Array laps = meta["laps"];
+    if (lap_index < 0 || lap_index >= laps.size()) return Dictionary();
+    Dictionary stats = laps[lap_index];
+    stats["is_in_progress"] = (lap_index == (int)meta["active_lap_index"]);
+    return stats;
 }
 
 Dictionary ACCProvider::get_lap_data(int lap_index) {
@@ -641,7 +1615,7 @@ Dictionary ACCProvider::get_lap_data(int lap_index) {
         cached_lap_index = lap_index;
     }
 
-    return _lap_to_dict(cached_lap);
+    return _lap_to_dict(cached_lap, loaded_session_static_data, loaded_session_samples_per_meter);
 }
 
 Dictionary ACCProvider::get_session_metadata_from_file(const String& file_path) {
@@ -1099,6 +2073,180 @@ void ACCProvider::_unwrap_lap_positions(ACC_LapDataChannels& lap) const {
     }
 }
 
+ACCProvider::LapSummary ACCProvider::_summarize_lap(const ACC_LapDataChannels& lap) const {
+    LapSummary sum;
+    sum.snapshot_count = (int)lap.speedKmh.size();
+    sum.timestamp_count = (int)lap.timestamp.size();
+
+    int current_sector = 0;
+    int last_boundary_time = 0;
+    size_t sec_n = std::min(lap.currentSectorIndex.size(), lap.iCurrentTime.size());
+    for (size_t j = 0; j < sec_n; j++) {
+        if (lap.currentSectorIndex[j] > current_sector) {
+            int sector_time = lap.iCurrentTime[j] - last_boundary_time;
+            if (sector_time > 0) {
+                sum.meta_sector_times[current_sector] = sector_time;
+            }
+            last_boundary_time = lap.iCurrentTime[j];
+            current_sector = lap.currentSectorIndex[j];
+        }
+    }
+
+    int stats_sec_idx = lap.currentSectorIndex.empty() ? 0 : lap.currentSectorIndex[0];
+    size_t stats_n = std::min({lap.timestamp.size(), lap.currentSectorIndex.size(), lap.lastSectorTime.size(), lap.iCurrentTime.size()});
+    for (size_t j = 0; j < stats_n; j++) {
+        if (lap.currentSectorIndex[j] != stats_sec_idx) {
+            if (lap.lastSectorTime[j] > 0 && lap.lastSectorTime[j] <= lap.iCurrentTime[j] + 2000) {
+                sum.stats_sector_times[stats_sec_idx] = lap.lastSectorTime[j];
+            }
+            stats_sec_idx = lap.currentSectorIndex[j];
+        }
+    }
+    sum.stats_end_sec_idx = stats_sec_idx;
+
+    std::map<int, float> sec_vmax;
+    std::map<int, float> sec_vmin;
+    std::map<int, float> sec_speed_sum;
+    std::map<int, int> sec_snapshot_count;
+    std::map<int, int> sec_throttle_count;
+    std::map<int, int> sec_brake_count;
+
+    for (size_t j = 0; j < lap.speedKmh.size(); j++) {
+        int loop_sec_idx = j < lap.currentSectorIndex.size() ? lap.currentSectorIndex[j] : 0;
+
+        float speed = lap.speedKmh[j];
+        float gas = j < lap.gas.size() ? lap.gas[j] : 0.0f;
+        float brake = j < lap.brake.size() ? lap.brake[j] : 0.0f;
+
+        if (!sec_vmax.count(loop_sec_idx)) {
+            sec_vmax[loop_sec_idx] = speed;
+            sec_vmin[loop_sec_idx] = speed;
+            sec_speed_sum[loop_sec_idx] = 0.0f;
+            sec_snapshot_count[loop_sec_idx] = 0;
+            sec_throttle_count[loop_sec_idx] = 0;
+            sec_brake_count[loop_sec_idx] = 0;
+        }
+
+        if (speed > sec_vmax[loop_sec_idx]) sec_vmax[loop_sec_idx] = speed;
+        if (speed < sec_vmin[loop_sec_idx]) sec_vmin[loop_sec_idx] = speed;
+        sec_speed_sum[loop_sec_idx] += speed;
+        sec_snapshot_count[loop_sec_idx]++;
+
+        if (gas > 0.05f) sec_throttle_count[loop_sec_idx]++;
+        if (brake > 0.05f) sec_brake_count[loop_sec_idx]++;
+
+        if (speed > sum.top_speed) {
+            sum.top_speed = speed;
+        }
+    }
+
+    for (const auto& pair : sec_snapshot_count) {
+        int s_idx = pair.first;
+        int cnt = pair.second;
+        if (cnt == 0) continue;
+
+        Dictionary s_dict;
+        s_dict["vmax_kmh"] = sec_vmax[s_idx];
+        s_dict["vmin_kmh"] = sec_vmin[s_idx];
+        s_dict["avg_speed_kmh"] = sec_speed_sum[s_idx] / cnt;
+        s_dict["throttle_pct"] = (float)sec_throttle_count[s_idx] / cnt * 100.0f;
+        s_dict["brake_pct"] = (float)sec_brake_count[s_idx] / cnt * 100.0f;
+
+        sum.sectors_data[s_idx] = s_dict;
+    }
+
+    if (!lap.normalizedCarPosition.empty()) {
+        sum.has_positions = true;
+        sum.pos_count = lap.normalizedCarPosition.size();
+        sum.first_pos = lap.normalizedCarPosition.front();
+        sum.last_pos = lap.normalizedCarPosition.back();
+
+        float total_progression = 0.0f;
+        for (size_t k = 1; k < lap.normalizedCarPosition.size(); k++) {
+            float diff = lap.normalizedCarPosition[k] - lap.normalizedCarPosition[k - 1];
+            if (diff < -0.5f) diff += 1.0f;
+            if (diff > 0.5f) diff -= 1.0f;
+            if (diff > 0.0f && diff < 0.1f) {
+                total_progression += diff;
+            }
+        }
+        sum.total_progression = total_progression;
+    }
+
+    if (!lap.isValidLap.empty() && !lap.iCurrentTime.empty()) {
+        for (size_t k = 0; k < lap.isValidLap.size(); k++) {
+            if (lap.isValidLap[k] == 0) {
+                sum.has_invalid_flag = true;
+                break;
+            }
+        }
+        if (!sum.has_invalid_flag) {
+            size_t min_size = std::min({lap.penaltyTime.size(), lap.flag.size(), lap.isInPitLane.size()});
+            for (size_t k = 0; k < min_size; k++) {
+                if (lap.penaltyTime[k] > 0.0f || lap.flag[k] == ACC_PENALTY_FLAG || lap.isInPitLane[k] == 1) {
+                    sum.has_invalid_flag = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!lap.iCurrentTime.empty()) {
+        sum.has_iCurrentTime = true;
+        sum.back_iCurrentTime = lap.iCurrentTime.back();
+        int max_ct = 0;
+        for (int t : lap.iCurrentTime) {
+            if (t > max_ct && t < INT_MAX) max_ct = t;
+        }
+        sum.max_iCurrentTime = max_ct;
+    }
+
+    if (!lap.iLastTime.empty()) {
+        sum.has_iLastTime = true;
+        std::map<int, int> counts;
+        int max_cnt = 0;
+        int most_freq = 0;
+        int max_lt = 0;
+        for (int t : lap.iLastTime) {
+            if (t > max_lt) max_lt = t;
+            if (t > 0 && t < INT_MAX) {
+                counts[t]++;
+                if (counts[t] > max_cnt) {
+                    max_cnt = counts[t];
+                    most_freq = t;
+                }
+            }
+        }
+        sum.most_freq_iLastTime = most_freq;
+        sum.max_iLastTime = max_lt;
+    }
+
+    if (!lap.currentSectorIndex.empty() && !lap.lastSectorTime.empty()) {
+        size_t n = std::min(lap.currentSectorIndex.size(), lap.lastSectorTime.size());
+        for (size_t k = 0; k < n; k++) {
+            if (lap.currentSectorIndex[k] == 0 && lap.lastSectorTime[k] > 0) {
+                sum.first_sec0_last_sector_time = lap.lastSectorTime[k];
+                break;
+            }
+        }
+    }
+
+    if (!lap.fuel.empty()) {
+        double consumed = 0.0;
+        float prev_fuel = lap.fuel[0];
+        for (size_t k = 1; k < lap.fuel.size(); k++) {
+            float current_fuel = lap.fuel[k];
+            if (current_fuel < prev_fuel) {
+                consumed += (prev_fuel - current_fuel);
+            }
+            prev_fuel = current_fuel;
+        }
+        sum.fuel_consumed = consumed;
+    }
+
+    return sum;
+}
+
 bool ACCProvider::_scan_session_summaries(const String& file_path, ACC_SPageStatic& out_static, double& out_spm, uint64_t& out_lap_count, int64_t& out_timestamp, std::vector<LapSummary>& out_summaries, double& out_total_driven, int& out_session_type) {
     out_summaries.clear();
     out_total_driven = 0.0;
@@ -1150,175 +2298,7 @@ bool ACCProvider::_scan_session_summaries(const String& file_path, ACC_SPageStat
             has_prev_pos = true;
         }
 
-        LapSummary sum;
-        sum.snapshot_count = (int)lap.speedKmh.size();
-        sum.timestamp_count = (int)lap.timestamp.size();
-
-        int current_sector = 0;
-        int last_boundary_time = 0;
-        for (size_t j = 0; j < lap.currentSectorIndex.size(); j++) {
-            if (lap.currentSectorIndex[j] > current_sector) {
-                int sector_time = lap.iCurrentTime[j] - last_boundary_time;
-                if (sector_time > 0) {
-                    sum.meta_sector_times[current_sector] = sector_time;
-                }
-                last_boundary_time = lap.iCurrentTime[j];
-                current_sector = lap.currentSectorIndex[j];
-            }
-        }
-
-        int stats_sec_idx = lap.currentSectorIndex.empty() ? 0 : lap.currentSectorIndex[0];
-        for (size_t j = 0; j < lap.timestamp.size(); j++) {
-            if (!lap.currentSectorIndex.empty() && lap.currentSectorIndex[j] != stats_sec_idx) {
-                if (lap.lastSectorTime[j] > 0 && lap.lastSectorTime[j] <= lap.iCurrentTime[j] + 2000) {
-                    sum.stats_sector_times[stats_sec_idx] = lap.lastSectorTime[j];
-                }
-                stats_sec_idx = lap.currentSectorIndex[j];
-            }
-        }
-        sum.stats_end_sec_idx = stats_sec_idx;
-
-        std::map<int, float> sec_vmax;
-        std::map<int, float> sec_vmin;
-        std::map<int, float> sec_speed_sum;
-        std::map<int, int> sec_snapshot_count;
-        std::map<int, int> sec_throttle_count;
-        std::map<int, int> sec_brake_count;
-
-        for (size_t j = 0; j < lap.speedKmh.size(); j++) {
-            int loop_sec_idx = lap.currentSectorIndex.empty() ? 0 : lap.currentSectorIndex[j];
-
-            float speed = lap.speedKmh[j];
-            float gas = j < lap.gas.size() ? lap.gas[j] : 0.0f;
-            float brake = j < lap.brake.size() ? lap.brake[j] : 0.0f;
-
-            if (!sec_vmax.count(loop_sec_idx)) {
-                sec_vmax[loop_sec_idx] = speed;
-                sec_vmin[loop_sec_idx] = speed;
-                sec_speed_sum[loop_sec_idx] = 0.0f;
-                sec_snapshot_count[loop_sec_idx] = 0;
-                sec_throttle_count[loop_sec_idx] = 0;
-                sec_brake_count[loop_sec_idx] = 0;
-            }
-
-            if (speed > sec_vmax[loop_sec_idx]) sec_vmax[loop_sec_idx] = speed;
-            if (speed < sec_vmin[loop_sec_idx]) sec_vmin[loop_sec_idx] = speed;
-            sec_speed_sum[loop_sec_idx] += speed;
-            sec_snapshot_count[loop_sec_idx]++;
-
-            if (gas > 0.05f) sec_throttle_count[loop_sec_idx]++;
-            if (brake > 0.05f) sec_brake_count[loop_sec_idx]++;
-
-            if (speed > sum.top_speed) {
-                sum.top_speed = speed;
-            }
-        }
-
-        for (const auto& pair : sec_snapshot_count) {
-            int s_idx = pair.first;
-            int cnt = pair.second;
-            if (cnt == 0) continue;
-
-            Dictionary s_dict;
-            s_dict["vmax_kmh"] = sec_vmax[s_idx];
-            s_dict["vmin_kmh"] = sec_vmin[s_idx];
-            s_dict["avg_speed_kmh"] = sec_speed_sum[s_idx] / cnt;
-            s_dict["throttle_pct"] = (float)sec_throttle_count[s_idx] / cnt * 100.0f;
-            s_dict["brake_pct"] = (float)sec_brake_count[s_idx] / cnt * 100.0f;
-
-            sum.sectors_data[s_idx] = s_dict;
-        }
-
-        if (!lap.normalizedCarPosition.empty()) {
-            sum.has_positions = true;
-            sum.pos_count = lap.normalizedCarPosition.size();
-            sum.first_pos = lap.normalizedCarPosition.front();
-            sum.last_pos = lap.normalizedCarPosition.back();
-
-            float total_progression = 0.0f;
-            for (size_t k = 1; k < lap.normalizedCarPosition.size(); k++) {
-                float diff = lap.normalizedCarPosition[k] - lap.normalizedCarPosition[k - 1];
-                if (diff < -0.5f) diff += 1.0f;
-                if (diff > 0.5f) diff -= 1.0f;
-                if (diff > 0.0f && diff < 0.1f) {
-                    total_progression += diff;
-                }
-            }
-            sum.total_progression = total_progression;
-        }
-
-        if (!lap.isValidLap.empty() && !lap.iCurrentTime.empty()) {
-            for (size_t k = 0; k < lap.isValidLap.size(); k++) {
-                if (lap.isValidLap[k] == 0) {
-                    sum.has_invalid_flag = true;
-                    break;
-                }
-            }
-            if (!sum.has_invalid_flag) {
-                size_t min_size = std::min({lap.penaltyTime.size(), lap.flag.size(), lap.isInPitLane.size()});
-                for (size_t k = 0; k < min_size; k++) {
-                    if (lap.penaltyTime[k] > 0.0f || lap.flag[k] == ACC_PENALTY_FLAG || lap.isInPitLane[k] == 1) {
-                        sum.has_invalid_flag = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if (!lap.iCurrentTime.empty()) {
-            sum.has_iCurrentTime = true;
-            sum.back_iCurrentTime = lap.iCurrentTime.back();
-            int max_ct = 0;
-            for (int t : lap.iCurrentTime) {
-                if (t > max_ct && t < INT_MAX) max_ct = t;
-            }
-            sum.max_iCurrentTime = max_ct;
-        }
-
-        if (!lap.iLastTime.empty()) {
-            sum.has_iLastTime = true;
-            std::map<int, int> counts;
-            int max_cnt = 0;
-            int most_freq = 0;
-            int max_lt = 0;
-            for (int t : lap.iLastTime) {
-                if (t > max_lt) max_lt = t;
-                if (t > 0 && t < INT_MAX) {
-                    counts[t]++;
-                    if (counts[t] > max_cnt) {
-                        max_cnt = counts[t];
-                        most_freq = t;
-                    }
-                }
-            }
-            sum.most_freq_iLastTime = most_freq;
-            sum.max_iLastTime = max_lt;
-        }
-
-        if (!lap.currentSectorIndex.empty() && !lap.lastSectorTime.empty()) {
-            size_t n = std::min(lap.currentSectorIndex.size(), lap.lastSectorTime.size());
-            for (size_t k = 0; k < n; k++) {
-                if (lap.currentSectorIndex[k] == 0 && lap.lastSectorTime[k] > 0) {
-                    sum.first_sec0_last_sector_time = lap.lastSectorTime[k];
-                    break;
-                }
-            }
-        }
-
-        if (!lap.fuel.empty()) {
-            double consumed = 0.0;
-            float prev_fuel = lap.fuel[0];
-            for (size_t k = 1; k < lap.fuel.size(); k++) {
-                float current_fuel = lap.fuel[k];
-                if (current_fuel < prev_fuel) {
-                    consumed += (prev_fuel - current_fuel);
-                }
-                prev_fuel = current_fuel;
-            }
-            sum.fuel_consumed = consumed;
-        }
-
-        out_summaries.push_back(std::move(sum));
+        out_summaries.push_back(_summarize_lap(lap));
     }
 
     infile.close();
@@ -1452,6 +2432,7 @@ Dictionary ACCProvider::_build_session_metadata(const ACC_SPageStatic& stat, uin
         lap_stats["snapshot_count"] = sum.snapshot_count;
         lap_stats["is_completed"] = is_completed;
         lap_stats["is_valid"] = is_valid;
+        lap_stats["fuel_consumed"] = sum.fuel_consumed;
         lap_stats["sectors_data"] = sum.sectors_data.duplicate(true);
 
         laps_arr.push_back(lap_stats);
@@ -1780,6 +2761,8 @@ void ACCProvider::logging_loop() {
 
     wchar_t cached_track[33] = {0};
     double current_track_length = 0.0;
+    std::vector<float> cached_sector_boundaries;
+    int live_current_sector = 0;
     
     // session tracking
     int current_session_type = -1;
@@ -1801,38 +2784,50 @@ void ACCProvider::logging_loop() {
                 current_session_index = dataGraphic->sessionIndex;
             } else if (dataGraphic->session != ACC_UNKNOWN && (dataGraphic->session != current_session_type || dataGraphic->sessionIndex != current_session_index)) {
                 // session changed
-                if (!sessions_data.empty()) {
+                int64_t new_gen = 0;
+                {
                     std::lock_guard<std::mutex> lock(data_mutex);
-                    
-                    int current_count = ++session_type_counts[current_session_type];
-                    String session_suffix = _get_session_suffix(current_session_type);
-                    if (current_count > 1) {
-                        session_suffix += "_" + String::num_int64(current_count);
-                    }
+                    if (!sessions_data.empty()) {
+                        if (save_to_disk.load()) {
+                            int current_count = ++session_type_counts[current_session_type];
+                            String session_suffix = _get_session_suffix(current_session_type);
+                            if (current_count > 1) {
+                                session_suffix += "_" + String::num_int64(current_count);
+                            }
 
-                    String output = session_output_file_path;
-                    String extension = output.get_extension();
-                    String base_path = output.get_basename();
-                    String final_path = base_path + session_suffix + "." + extension;
-                    
-                    if (auto_save_callback) {
-                        auto_save_callback(final_path);
+                            String output = session_output_file_path;
+                            String extension = output.get_extension();
+                            String base_path = output.get_basename();
+                            String final_path = base_path + session_suffix + "." + extension;
+                            
+                            if (auto_save_callback) {
+                                auto_save_callback(final_path);
+                            }
+                            
+                            std::vector<std::shared_ptr<ACC_LapDataChannels>> data_to_save = std::move(sessions_data);
+                            sessions_data.clear();
+                            ACC_SPageStatic static_copy = *dataStatic;
+                            double save_spm = samples_per_meter;
+                            
+                            std::thread([this, data_to_save = std::move(data_to_save), static_copy, save_spm, final_path]() mutable {
+                                this->_flush_sessions_to_disk(std::move(data_to_save), static_copy, save_spm, final_path);
+                            }).detach();
+                        } else {
+                            sessions_data.clear();
+                        }
                     }
-                    
-                    std::vector<ACC_LapDataChannels> data_to_save = std::move(sessions_data);
-                    sessions_data.clear();
-                    ACC_SPageStatic static_copy = *dataStatic;
-                    double save_spm = samples_per_meter;
-                    
-                    std::thread([this, data_to_save = std::move(data_to_save), static_copy, save_spm, final_path]() mutable {
-                        this->_flush_sessions_to_disk(std::move(data_to_save), static_copy, save_spm, final_path);
-                    }).detach();
+                    new_gen = live_session_gen.fetch_add(1) + 1;
+                }
+
+                if (live_session_reset_callback) {
+                    live_session_reset_callback(new_gen);
                 }
                 
                 current_session_type = dataGraphic->session;
                 current_session_index = dataGraphic->sessionIndex;
                 last_lap_count = 0;
                 last_recorded_meter = -1.0;
+                live_current_sector = 0;
             }
 
             if (dataGraphic->status == ACC_OFF) {
@@ -1854,7 +2849,9 @@ void ACCProvider::logging_loop() {
             if (dataStatic) {
                 if (wcsncmp(dataStatic->track, cached_track, 33) != 0) {
                     for (int i = 0; i < 33; ++i) cached_track[i] = dataStatic->track[i];
-                    current_track_length = get_acc_track_length(wchar_to_gdstring(cached_track, 33).to_lower());
+                    String track_lower = wchar_to_gdstring(cached_track, 33).to_lower();
+                    current_track_length = get_acc_track_length(track_lower);
+                    cached_sector_boundaries = get_acc_sectors(track_lower);
                 }
             }
 
@@ -1889,6 +2886,7 @@ void ACCProvider::logging_loop() {
                 continue;
             }
 
+            int completed_lap_to_notify = -1;
             {
                 std::lock_guard<std::mutex> lock(data_mutex);
 
@@ -1896,7 +2894,7 @@ void ACCProvider::logging_loop() {
                 
                 // prevent garage-to-pit teleportation jumps from ruining the out-lap chart
                 // wait until the car actually moves before recording the first lap's samples
-                if (sessions_data.empty() || sessions_data.back().timestamp.empty()) {
+                if (sessions_data.empty() || !sessions_data.back() || sessions_data.back()->timestamp.empty()) {
                     if (dataPhysics->speedKmh < 1.0f) {
                         continue;
                     }
@@ -1940,19 +2938,23 @@ void ACCProvider::logging_loop() {
 
                 if (lap_changed || sessions_data.empty()) {
                     bool should_push = true;
-                    if (!sessions_data.empty()) {
-                        auto& last_lap = sessions_data.back();
+                    if (!sessions_data.empty() && sessions_data.back()) {
+                        auto& last_lap = *sessions_data.back();
                         if (last_lap.timestamp.size() < 10) {
                             should_push = false;
                         }
                     }
 
                     if (should_push) {
-                        sessions_data.push_back(ACC_LapDataChannels());
+                        if (!sessions_data.empty()) {
+                            completed_lap_to_notify = (int)sessions_data.size() - 1;
+                        }
+                        sessions_data.push_back(std::make_shared<ACC_LapDataChannels>());
                     } else {
-                        sessions_data.back().clear();
+                        sessions_data.back()->clear();
                     }
                     last_recorded_meter = -INFINITY;
+                    live_current_sector = 0;
                 }
 
                 // track continuous spline distance
@@ -2041,7 +3043,7 @@ void ACCProvider::logging_loop() {
                         }
                     }
                     
-                    auto& lap = sessions_data.back();
+                    auto& lap = *sessions_data.back();
 
                     // time interpolation pass
                     // since we trigger records based on high-frequency distance (complementary filter above),
@@ -2078,12 +3080,15 @@ void ACCProvider::logging_loop() {
                     lap.numberOfLaps.push_back(dataGraphic->numberOfLaps);
                     lap.completedLaps.push_back(dataGraphic->completedLaps);
                     
+                    while (live_current_sector < (int)cached_sector_boundaries.size() && smoothed_normalizedCarPosition >= cached_sector_boundaries[live_current_sector]) {
+                        live_current_sector++;
+                    }
                     lap.status.push_back(dataGraphic->status);
                     lap.session.push_back(dataGraphic->session);
                     lap.position.push_back(dataGraphic->position);
                     lap.sessionTimeLeft.push_back(dataGraphic->sessionTimeLeft);
                     lap.isInPit.push_back(dataGraphic->isInPit);
-                    lap.currentSectorIndex.push_back(dataGraphic->currentSectorIndex);
+                    lap.currentSectorIndex.push_back(live_current_sector);
                     lap.lastSectorTime.push_back(dataGraphic->lastSectorTime);
                     
                     // graphic strings
@@ -2331,15 +3336,6 @@ void ACCProvider::logging_loop() {
                     lap.gVibrations.push_back(dataPhysics->gVibrations);
                     lap.absVibrations.push_back(dataPhysics->absVibrations);
 
-                    // graphic
-                    lap.status.push_back(dataGraphic->status);
-                    lap.session.push_back(dataGraphic->session);
-                    lap.position.push_back(dataGraphic->position);
-                    lap.sessionTimeLeft.push_back(dataGraphic->sessionTimeLeft);
-                    lap.isInPit.push_back(dataGraphic->isInPit);
-                    lap.currentSectorIndex.push_back(dataGraphic->currentSectorIndex);
-                    lap.lastSectorTime.push_back(dataGraphic->lastSectorTime);
-
                     // dynamic car coordinate tracking
                     // acc assigns unique connection ids (e.g. 1046) that easily exceed the 60 slot map limit.
                     // to find our exact coordinate index without slowing down the 400Hz tick, we use a 3-step search:
@@ -2448,6 +3444,10 @@ void ACCProvider::logging_loop() {
                     lap.gapBehind.push_back(dataGraphic->gapBehind);
                 }
             }
+
+            if (completed_lap_to_notify >= 0 && live_lap_completed_callback) {
+                live_lap_completed_callback(completed_lap_to_notify);
+            }
         }
 
         std::this_thread::sleep_until(next_tick);
@@ -2555,7 +3555,6 @@ Dictionary ACCProvider::get_loaded_session_lap_stats(int lap_index) {
 }
 
 Dictionary ACCProvider::calculate_lap_time_delta(const String& target_file_path, int target_lap_index, const String& current_file_path, int current_lap_index, const PackedFloat32Array& reference_positions) {
-    PackedFloat32Array cumulative_delta;
     Dictionary result;
     result["cumulative_delta"] = PackedFloat32Array();
     result["delta_rate"] = PackedFloat32Array();
@@ -2596,154 +3595,12 @@ Dictionary ACCProvider::calculate_lap_time_delta(const String& target_file_path,
         if (!load_lap(actual_curr_path, current_lap_index, current_lap)) return result;
     }
 
-    const std::vector<float>& raw_target_pos = target_lap.normalizedCarPosition;
-    const std::vector<double>& target_time = target_lap.timestamp;
-    
-    const std::vector<float>& raw_current_pos = current_lap.normalizedCarPosition;
-    const std::vector<double>& current_time = current_lap.timestamp;
-
-    int target_n = raw_target_pos.size();
-    int current_n = raw_current_pos.size();
-    if (target_n < 2 || current_n < 2) return result;
-
-    const float* ref_data = nullptr;
-    int ref_n = 0;
-    if (reference_positions.size() > 0) {
-        ref_data = reference_positions.ptr();
-        ref_n = reference_positions.size();
-    } else {
-        ref_data = raw_current_pos.data();
-        ref_n = raw_current_pos.size();
-    }
-
-    if (ref_n == 0) return result;
-
-    cumulative_delta.resize(ref_n);
-    float* ptr = cumulative_delta.ptrw();
-
-    // handle wrap-around at the end of the lap for target
-    std::vector<float> target_pos(target_n);
-    float last_target_raw_p = raw_target_pos[0];
-    float target_p_offset = 0.0f;
-    for (int i = 0; i < target_n; ++i) {
-        float raw_p = raw_target_pos[i];
-        if (i > 0 && raw_p < last_target_raw_p - 0.5f) {
-            target_p_offset += 1.0f;
-        }
-        last_target_raw_p = raw_p;
-        target_pos[i] = raw_p + target_p_offset;
-    }
-
-    // handle wrap-around for current
-    std::vector<float> curr_pos(current_n);
-    float last_curr_raw_p = raw_current_pos[0];
-    float curr_p_offset = 0.0f;
-    for (int i = 0; i < current_n; ++i) {
-        float raw_p = raw_current_pos[i];
-        if (i > 0 && raw_p < last_curr_raw_p - 0.5f) {
-            curr_p_offset += 1.0f;
-        }
-        last_curr_raw_p = raw_p;
-        curr_pos[i] = raw_p + curr_p_offset;
-    }
-
-    int target_idx = 0;
-    int curr_idx = 0;
-
-    float last_ref_raw_p = ref_data[0];
-    float ref_p_offset = 0.0f;
-
-    for (int i = 0; i < ref_n; ++i) {
-        float raw_p = ref_data[i];
-        
-        if (i > 0 && raw_p < last_ref_raw_p - 0.5f) {
-            ref_p_offset += 1.0f;
-        }
-        last_ref_raw_p = raw_p;
-        float ref_p = raw_p + ref_p_offset;
-
-        // interpolate target
-        while (target_idx < target_n - 1 && target_pos[target_idx + 1] < ref_p) {
-            target_idx++;
-        }
-
-        float t_time;
-        bool t_valid = true;
-        if (target_idx >= target_n - 1) {
-            if (ref_p > target_pos[target_n - 1]) {
-                t_valid = false;
-            } else {
-                t_time = (float)target_time[target_n - 1];
-            }
-        } else if (ref_p < target_pos[0]) {
-            t_valid = false;
-        } else {
-            float p1 = target_pos[target_idx];
-            float p2 = target_pos[target_idx + 1];
-            float t1 = (float)target_time[target_idx];
-            float t2 = (float)target_time[target_idx + 1];
-            
-            if (p2 - p1 > 0.000001f) {
-                float t = (ref_p - p1) / (p2 - p1);
-                t_time = t1 + t * (t2 - t1);
-            } else {
-                t_time = t1;
-            }
-        }
-
-        // interpolate current
-        while (curr_idx < current_n - 1 && curr_pos[curr_idx + 1] < ref_p) {
-            curr_idx++;
-        }
-
-        float c_time;
-        bool c_valid = true;
-        if (curr_idx >= current_n - 1) {
-            if (ref_p > curr_pos[current_n - 1]) {
-                c_valid = false;
-            } else {
-                c_time = (float)current_time[current_n - 1];
-            }
-        } else if (ref_p < curr_pos[0]) {
-            c_valid = false;
-        } else {
-            float p1 = curr_pos[curr_idx];
-            float p2 = curr_pos[curr_idx + 1];
-            float t1 = (float)current_time[curr_idx];
-            float t2 = (float)current_time[curr_idx + 1];
-            
-            if (p2 - p1 > 0.000001f) {
-                float t = (ref_p - p1) / (p2 - p1);
-                c_time = t1 + t * (t2 - t1);
-            } else {
-                c_time = t1;
-            }
-        }
-        
-        if (!t_valid || !c_valid) {
-            ptr[i] = std::numeric_limits<float>::quiet_NaN();
-        } else {
-            ptr[i] = c_time - t_time;
-        }
-    }
-
-    // calculated math channels usually suffer from high-frequency noise
-    // due to position quantization and interpolation limits.
-    // we apply a centered moving average to smooth the delta without introducing phase shift.
-    // dynamic window size targeting 25 meters of physical track distance.
-    int window_size = std::max(3, (int)(25.0 * session_spm));
-    if (window_size % 2 == 0) window_size += 1; // ensure odd number
-    smooth_float_array(cumulative_delta, window_size);
-
-    result["cumulative_delta"] = cumulative_delta;
-
-    PackedFloat32Array delta_rate;
-    delta_rate.resize(cumulative_delta.size());
-    float* delta_rate_ptr = delta_rate.ptrw();
-    for (int i = 1; i < cumulative_delta.size(); i++) {
-        delta_rate_ptr[i] = cumulative_delta[i] - cumulative_delta[i - 1];
-    }
-    result["delta_rate"] = delta_rate;
-
-    return result;
+    return calc_lap_time_delta_arrays(
+        to_float_array(target_lap.normalizedCarPosition),
+        to_float_array(target_lap.timestamp),
+        to_float_array(current_lap.normalizedCarPosition),
+        to_float_array(current_lap.timestamp),
+        session_spm,
+        reference_positions
+    );
 }

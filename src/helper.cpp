@@ -2,10 +2,12 @@
 // Copyright (C) 2026 Ali Arcan Akgün
 
 #include "helper.h"
+#include <godot_cpp/variant/variant.hpp>
 #include <string>
 #include <vector>
 #include <cmath>
 #include <algorithm>
+#include <limits>
 
 using namespace godot;
 
@@ -65,6 +67,120 @@ void smooth_float_array(godot::PackedFloat32Array& arr, int window_size) {
     for (int i = 0; i < n; ++i) {
         out_ptr[i] = smoothed_result[i];
     }
+}
+
+Dictionary calc_lap_time_delta_arrays(
+    const PackedFloat32Array& target_pos_in, const PackedFloat32Array& target_time_in,
+    const PackedFloat32Array& current_pos_in, const PackedFloat32Array& current_time_in,
+    double session_spm, const PackedFloat32Array& reference_positions) {
+
+    Dictionary result;
+    result["cumulative_delta"] = PackedFloat32Array();
+    result["delta_rate"] = PackedFloat32Array();
+
+    int target_n = std::min((int)target_pos_in.size(), (int)target_time_in.size());
+    int current_n = std::min((int)current_pos_in.size(), (int)current_time_in.size());
+    if (target_n < 2 || current_n < 2) return result;
+
+    const float* raw_target_pos = target_pos_in.ptr();
+    const float* target_time = target_time_in.ptr();
+    const float* raw_current_pos = current_pos_in.ptr();
+    const float* current_time = current_time_in.ptr();
+
+    const float* ref_data = nullptr;
+    int ref_n = 0;
+    if (reference_positions.size() > 0) {
+        ref_data = reference_positions.ptr();
+        ref_n = reference_positions.size();
+    } else {
+        ref_data = raw_current_pos;
+        ref_n = current_n;
+    }
+    if (ref_n == 0) return result;
+
+    auto unwrap = [](const float* raw, int n) {
+        std::vector<float> out(n);
+        float last = raw[0];
+        float offset = 0.0f;
+        for (int i = 0; i < n; ++i) {
+            float p = raw[i];
+            if (i > 0 && p < last - 0.5f) offset += 1.0f;
+            last = p;
+            out[i] = p + offset;
+        }
+        return out;
+    };
+
+    std::vector<float> target_pos = unwrap(raw_target_pos, target_n);
+    std::vector<float> curr_pos = unwrap(raw_current_pos, current_n);
+
+    PackedFloat32Array cumulative_delta;
+    cumulative_delta.resize(ref_n);
+    float* ptr = cumulative_delta.ptrw();
+
+    int target_idx = 0;
+    int curr_idx = 0;
+    float last_ref_raw_p = ref_data[0];
+    float ref_p_offset = 0.0f;
+
+    auto interp_time = [](const std::vector<float>& pos, const float* time, int n, int& idx, float ref_p, float& out_time) -> bool {
+        while (idx < n - 1 && pos[idx + 1] < ref_p) {
+            idx++;
+        }
+        if (idx >= n - 1) {
+            if (ref_p > pos[n - 1]) return false;
+            out_time = time[n - 1];
+            return true;
+        }
+        if (ref_p < pos[0]) return false;
+
+        float p1 = pos[idx];
+        float p2 = pos[idx + 1];
+        float t1 = time[idx];
+        float t2 = time[idx + 1];
+        if (p2 - p1 > 0.000001f) {
+            float t = (ref_p - p1) / (p2 - p1);
+            out_time = t1 + t * (t2 - t1);
+        } else {
+            out_time = t1;
+        }
+        return true;
+    };
+
+    for (int i = 0; i < ref_n; ++i) {
+        float raw_p = ref_data[i];
+        if (i > 0 && raw_p < last_ref_raw_p - 0.5f) ref_p_offset += 1.0f;
+        last_ref_raw_p = raw_p;
+        float ref_p = raw_p + ref_p_offset;
+
+        float t_time = 0.0f;
+        float c_time = 0.0f;
+        bool t_valid = interp_time(target_pos, target_time, target_n, target_idx, ref_p, t_time);
+        bool c_valid = interp_time(curr_pos, current_time, current_n, curr_idx, ref_p, c_time);
+
+        ptr[i] = (!t_valid || !c_valid) ? std::numeric_limits<float>::quiet_NaN() : (c_time - t_time);
+    }
+
+    // calculated math channels suffer from high freq noise.
+    // we apply a centered moving average to smooth the delta without introducing phase shift.
+    // dynamic window size targeting 25 meters of physical track distance.
+    if (session_spm <= 0.0) session_spm = 1.0;
+    int window_size = std::max(3, (int)(25.0 * session_spm));
+    if (window_size % 2 == 0) window_size += 1; // ensure odd number
+    smooth_float_array(cumulative_delta, window_size);
+
+    result["cumulative_delta"] = cumulative_delta;
+
+    PackedFloat32Array delta_rate;
+    delta_rate.resize(cumulative_delta.size());
+    float* delta_rate_ptr = delta_rate.ptrw();
+    if (cumulative_delta.size() > 0) delta_rate_ptr[0] = 0.0f;
+    for (int i = 1; i < cumulative_delta.size(); i++) {
+        delta_rate_ptr[i] = cumulative_delta[i] - cumulative_delta[i - 1];
+    }
+    result["delta_rate"] = delta_rate;
+
+    return result;
 }
 
 PackedFloat32Array calc_derivative(const std::vector<float>& values, const std::vector<int32_t>& time_ms, int smoothing_window, float multiplier) {
@@ -140,7 +256,12 @@ PackedFloat32Array calc_tyre_slip_angle(
         hx.size(), hy.size(), hz.size(),
         speed_kmh.size(), wheel_load.size()
     });
-    if (n < 2) return arr;
+    if (n == 0) return arr;
+    if (n == 1) {
+        arr.resize(1);
+        arr.set(0, 0.0f);
+        return arr;
+    }
 
     if (samples_per_meter <= 0.0) samples_per_meter = 1.0;
     int step = std::max(1, static_cast<int>(std::round(0.5 * samples_per_meter)));

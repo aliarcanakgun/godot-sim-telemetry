@@ -5,6 +5,7 @@
 #include "ac_provider.h"
 #include "acc_provider.h"
 #include "driving_analyzer.h"
+#include "helper.h"
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
 #include "telemetry_file.h"
@@ -78,12 +79,19 @@ void SimTelemetryManager::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_current_sim_id"), &SimTelemetryManager::get_current_sim_id);
     ClassDB::bind_method(D_METHOD("get_sim_status"), &SimTelemetryManager::get_sim_status);
 
-    ClassDB::bind_method(D_METHOD("start_logging", "output_file_path"), &SimTelemetryManager::start_logging);
+    ClassDB::bind_method(D_METHOD("start_logging", "output_file_path", "save_to_disk"), &SimTelemetryManager::start_logging, DEFVAL(""), DEFVAL(true));
     ClassDB::bind_method(D_METHOD("finish_logging", "output_file_path"), &SimTelemetryManager::finish_logging, DEFVAL(""));
     ClassDB::bind_method(D_METHOD("is_currently_logging"), &SimTelemetryManager::is_currently_logging);
 
     ClassDB::bind_method(D_METHOD("get_live_static_data"), &SimTelemetryManager::get_live_static_data);
     ClassDB::bind_method(D_METHOD("get_live_snapshot"), &SimTelemetryManager::get_live_snapshot);
+    ClassDB::bind_method(D_METHOD("get_live_frame"), &SimTelemetryManager::get_live_frame);
+    ClassDB::bind_method(D_METHOD("get_live_session_generation"), &SimTelemetryManager::get_live_session_generation);
+    ClassDB::bind_method(D_METHOD("get_live_lap_count"), &SimTelemetryManager::get_live_lap_count);
+    ClassDB::bind_method(D_METHOD("get_live_session_metadata"), &SimTelemetryManager::get_live_session_metadata);
+    ClassDB::bind_method(D_METHOD("get_live_lap_stats", "lap_index"), &SimTelemetryManager::get_live_lap_stats);
+    ClassDB::bind_method(D_METHOD("get_live_lap_data", "lap_index"), &SimTelemetryManager::get_live_lap_data);
+    ClassDB::bind_method(D_METHOD("get_live_lap_delta", "expected_gen", "expected_lap_index", "from_index", "channels"), &SimTelemetryManager::get_live_lap_delta, DEFVAL(PackedStringArray()));
 
     ClassDB::bind_method(D_METHOD("load_session_data", "file_path"), &SimTelemetryManager::load_session_data);
     ClassDB::bind_method(D_METHOD("get_session_metadata", "file_path"), &SimTelemetryManager::get_session_metadata);
@@ -99,13 +107,19 @@ void SimTelemetryManager::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_loaded_session_total_laps"), &SimTelemetryManager::get_loaded_session_total_laps);
     ClassDB::bind_method(D_METHOD("get_loaded_session_lap_stats", "lap_index"), &SimTelemetryManager::get_loaded_session_lap_stats);
     ClassDB::bind_method(D_METHOD("calculate_lap_time_delta", "target_file_path", "target_lap_index", "current_file_path", "current_lap_index", "reference_positions"), &SimTelemetryManager::calculate_lap_time_delta, DEFVAL(0), DEFVAL(""), DEFVAL(0), DEFVAL(PackedFloat32Array()));
+    ClassDB::bind_method(D_METHOD("calculate_lap_time_delta_from_data", "target_lap", "current_lap", "spm", "reference_positions"), &SimTelemetryManager::calculate_lap_time_delta_from_data, DEFVAL(1.0), DEFVAL(PackedFloat32Array()));
     ClassDB::bind_method(D_METHOD("analyze_lap", "lap_data", "reference_lap_data"), &SimTelemetryManager::analyze_lap, DEFVAL(Dictionary()));
+    ClassDB::bind_method(D_METHOD("analyze_live_lap", "lap_data", "reference_lap_data", "is_in_progress"), &SimTelemetryManager::analyze_live_lap, DEFVAL(Dictionary()), DEFVAL(false));
     ClassDB::bind_method(D_METHOD("get_array_min_max", "array"), &SimTelemetryManager::get_array_min_max);
     ClassDB::bind_method(D_METHOD("get_channel_name", "standard_name"), &SimTelemetryManager::get_channel_name);
+    ClassDB::bind_method(D_METHOD("get_live_channel_name", "standard_name"), &SimTelemetryManager::get_live_channel_name);
     ClassDB::bind_method(D_METHOD("supports_drs"), &SimTelemetryManager::supports_drs);
+    ClassDB::bind_method(D_METHOD("live_supports_drs"), &SimTelemetryManager::live_supports_drs);
 
     ClassDB::add_signal("SimTelemetryManager", MethodInfo("connection_lost"));
     ClassDB::add_signal("SimTelemetryManager", MethodInfo("session_auto_saved", PropertyInfo(Variant::STRING, "file_path")));
+    ClassDB::add_signal("SimTelemetryManager", MethodInfo("live_lap_completed", PropertyInfo(Variant::INT, "lap_index")));
+    ClassDB::add_signal("SimTelemetryManager", MethodInfo("live_session_reset", PropertyInfo(Variant::INT, "session_gen")));
     ClassDB::add_signal("SimTelemetryManager", MethodInfo("compression_finished", PropertyInfo(Variant::STRING, "file_path"), PropertyInfo(Variant::BOOL, "success")));
     ClassDB::add_signal("SimTelemetryManager", MethodInfo("uncompression_finished", PropertyInfo(Variant::STRING, "file_path"), PropertyInfo(Variant::BOOL, "success")));
 
@@ -136,6 +150,12 @@ ISimProvider* SimTelemetryManager::_create_provider(const String& sim_id) {
     if (provider) {
         provider->set_auto_save_callback([this](String path) {
             this->call_deferred("emit_signal", "session_auto_saved", path);
+        });
+        provider->set_live_lap_completed_callback([this](int lap_idx) {
+            this->call_deferred("emit_signal", "live_lap_completed", lap_idx);
+        });
+        provider->set_live_session_reset_callback([this](int64_t gen) {
+            this->call_deferred("emit_signal", "live_session_reset", gen);
         });
         provider->set_compression_method(default_compression_method);
     }
@@ -171,10 +191,10 @@ ISimProvider* SimTelemetryManager::_get_provider_for_signature(const String& sig
 }
 
 void SimTelemetryManager::_process(double delta) {
-    if (active_provider) {
-        bool was_connected = active_provider->is_connected();
-        active_provider->update();
-        if (was_connected && !active_provider->is_connected()) {
+    if (live_provider) {
+        bool was_connected = live_provider->is_connected();
+        live_provider->update();
+        if (was_connected && !live_provider->is_connected()) {
             emit_signal("connection_lost");
         }
     }
@@ -188,10 +208,10 @@ String SimTelemetryManager::connect_to_sim(const String& sim_id) {
 
     new_prov->set_samples_per_meter(samples_per_meter);
 
-    active_provider.reset(new_prov);
+    live_provider.reset(new_prov);
     current_sim_id = sim_id;
 
-    return active_provider->connect_provider();
+    return live_provider->connect_provider();
 }
 
 String SimTelemetryManager::detect_active_sim() const {
@@ -207,16 +227,16 @@ String SimTelemetryManager::detect_active_sim() const {
 }
 
 void SimTelemetryManager::disconnect_from_sim() {
-    if (active_provider) {
-        active_provider->disconnect_provider();
-        active_provider.reset();
+    if (live_provider) {
+        live_provider->disconnect_provider();
+        live_provider.reset();
         current_sim_id = "";
     }
 }
 
 bool SimTelemetryManager::is_connected_to_sim() const {
-    if (active_provider) {
-        return active_provider->is_connected();
+    if (live_provider) {
+        return live_provider->is_connected();
     }
     return false;
 }
@@ -226,43 +246,93 @@ String SimTelemetryManager::get_current_sim_id() const {
 }
 
 int SimTelemetryManager::get_sim_status() {
-    if (!active_provider) return 0;
-    return active_provider->get_provider_status();
+    if (!live_provider) return 0;
+    return live_provider->get_provider_status();
 }
 
-String SimTelemetryManager::start_logging(const String& output_file_path) {
-    if (!active_provider) return "No active provider.";
-    return active_provider->start_capture(output_file_path);
+String SimTelemetryManager::start_logging(const String& output_file_path, bool save_to_disk) {
+    if (!live_provider) return "No active provider.";
+    return live_provider->start_capture(output_file_path, save_to_disk);
 }
 
 String SimTelemetryManager::finish_logging(const String& output_file_path) {
-    if (!active_provider) return "No active provider.";
-    return active_provider->stop_capture(output_file_path);
+    if (!live_provider) return "No active provider.";
+    return live_provider->stop_capture(output_file_path);
 }
 
 bool SimTelemetryManager::is_currently_logging() const {
-    if (active_provider) {
-        return active_provider->is_logging_active();
+    if (live_provider) {
+        return live_provider->is_logging_active();
     }
     return false;
 }
 
 Dictionary SimTelemetryManager::get_live_static_data() {
-    if (!active_provider) return Dictionary();
-    return active_provider->get_live_static_data();
+    if (!live_provider) return Dictionary();
+    return live_provider->get_live_static_data();
 }
 
 Ref<GDLapTelemetry> SimTelemetryManager::get_live_snapshot() {
     Ref<GDLapTelemetry> snapshot;
     snapshot.instantiate();
     
-    if (active_provider) {
-        Dictionary dict = active_provider->get_live_snapshot();
+    if (live_provider) {
+        Dictionary dict = live_provider->get_live_snapshot();
         if (!dict.is_empty()) {
             snapshot->set_channels(dict);
         }
     }
     return snapshot;
+}
+
+Dictionary SimTelemetryManager::get_live_frame() {
+    if (!live_provider) return Dictionary();
+    return live_provider->get_live_frame();
+}
+
+int64_t SimTelemetryManager::get_live_session_generation() const {
+    if (!live_provider) return 0;
+    return live_provider->get_live_session_generation();
+}
+
+int SimTelemetryManager::get_live_lap_count() {
+    if (!live_provider) return 0;
+    return live_provider->get_live_lap_count();
+}
+
+Dictionary SimTelemetryManager::get_live_session_metadata() {
+    if (!live_provider) return Dictionary();
+    return live_provider->get_live_session_metadata();
+}
+
+Dictionary SimTelemetryManager::get_live_lap_stats(int lap_index) {
+    if (!live_provider) return Dictionary();
+    return live_provider->get_live_lap_stats(lap_index);
+}
+
+Ref<GDLapTelemetry> SimTelemetryManager::get_live_lap_data(int lap_index) {
+    if (!live_provider) return Ref<GDLapTelemetry>();
+    Dictionary lap_dict = live_provider->get_live_lap_data(lap_index);
+    if (lap_dict.is_empty()) return Ref<GDLapTelemetry>();
+
+    Ref<GDLapTelemetry> lap_obj;
+    lap_obj.instantiate();
+    lap_obj->set_channels(lap_dict);
+    return lap_obj;
+}
+
+Dictionary SimTelemetryManager::get_live_lap_delta(int64_t expected_gen, int expected_lap_index, int from_index, const PackedStringArray& channels) {
+    if (!live_provider) {
+        Dictionary res;
+        res["status"] = "idle";
+        res["session_gen"] = (int64_t)0;
+        res["lap_index"] = -1;
+        res["next_index"] = 0;
+        res["overwrite_count"] = 0;
+        res["channels"] = Dictionary();
+        return res;
+    }
+    return live_provider->get_live_lap_delta(expected_gen, expected_lap_index, from_index, channels);
 }
 
 String SimTelemetryManager::load_session_data(const String& file_path) {
@@ -287,8 +357,8 @@ String SimTelemetryManager::load_session_data(const String& file_path) {
     
     new_prov->set_samples_per_meter(samples_per_meter);
     
-    active_provider.reset(new_prov);
-    return active_provider->load_session(file_path);
+    loaded_provider.reset(new_prov);
+    return loaded_provider->load_session(file_path);
 }
 
 Dictionary SimTelemetryManager::get_session_metadata(const String& file_path) {
@@ -304,21 +374,22 @@ Dictionary SimTelemetryManager::get_session_metadata(const String& file_path) {
 }
 
 Dictionary SimTelemetryManager::get_loaded_session_metadata() {
-    if (active_provider) {
-        return active_provider->get_session_metadata();
+    if (loaded_provider) {
+        return loaded_provider->get_session_metadata();
     }
     return Dictionary();
 }
 
 void SimTelemetryManager::close_loaded_session() {
-    if (active_provider) {
-        active_provider->close_session();
+    if (loaded_provider) {
+        loaded_provider->close_session();
+        loaded_provider.reset();
     }
 }
 
 int SimTelemetryManager::get_loaded_session_lap_count() {
-    if (!active_provider) return 0;
-    return active_provider->get_loaded_session_lap_count();
+    if (!loaded_provider) return 0;
+    return loaded_provider->get_loaded_session_lap_count();
 }
 
 
@@ -326,8 +397,8 @@ int SimTelemetryManager::get_loaded_session_lap_count() {
 
 void SimTelemetryManager::set_default_compression_method(CompressionMethod method) {
     default_compression_method = method;
-    if (active_provider) {
-        active_provider->set_compression_method(method);
+    if (live_provider) {
+        live_provider->set_compression_method(method);
     }
 }
 
@@ -461,15 +532,15 @@ void SimTelemetryManager::uncompress_file_async(const String& file_path) {
 }
 
 double SimTelemetryManager::get_loaded_session_samples_per_meter() {
-    if (active_provider) {
-        return active_provider->get_loaded_session_samples_per_meter();
+    if (loaded_provider) {
+        return loaded_provider->get_loaded_session_samples_per_meter();
     }
     return 0.0;
 }
 
 Ref<GDLapTelemetry> SimTelemetryManager::get_loaded_session_lap_data(int lap_index) {
-    if (!active_provider) return Ref<GDLapTelemetry>();
-    Dictionary lap_dict = active_provider->get_lap_data(lap_index);
+    if (!loaded_provider) return Ref<GDLapTelemetry>();
+    Dictionary lap_dict = loaded_provider->get_lap_data(lap_index);
     if (lap_dict.is_empty()) return Ref<GDLapTelemetry>();
     
     Ref<GDLapTelemetry> lap_obj;
@@ -479,49 +550,87 @@ Ref<GDLapTelemetry> SimTelemetryManager::get_loaded_session_lap_data(int lap_ind
 }
 
 Dictionary SimTelemetryManager::get_loaded_session_static_data() {
-    if (!active_provider) return Dictionary();
-    return active_provider->get_loaded_session_static_data();
+    if (!loaded_provider) return Dictionary();
+    return loaded_provider->get_loaded_session_static_data();
 }
 
 double SimTelemetryManager::get_loaded_session_total_fuel_consumption() {
-    if (!active_provider) return 0.0;
-    return active_provider->get_loaded_session_total_fuel_consumption();
+    if (!loaded_provider) return 0.0;
+    return loaded_provider->get_loaded_session_total_fuel_consumption();
 }
 
 double SimTelemetryManager::get_loaded_session_lap_fuel_consumption(int lap_index) {
-    if (!active_provider) return 0.0;
-    return active_provider->get_loaded_session_lap_fuel_consumption(lap_index);
+    if (!loaded_provider) return 0.0;
+    return loaded_provider->get_loaded_session_lap_fuel_consumption(lap_index);
 }
 
 double SimTelemetryManager::get_loaded_session_total_laps() {
-    if (!active_provider) return 0.0;
-    return active_provider->get_loaded_session_total_laps();
+    if (!loaded_provider) return 0.0;
+    return loaded_provider->get_loaded_session_total_laps();
 }
 
 Dictionary SimTelemetryManager::get_loaded_session_lap_stats(int lap_index) {
-    if (!active_provider) return Dictionary();
-    return active_provider->get_loaded_session_lap_stats(lap_index);
+    if (!loaded_provider) return Dictionary();
+    return loaded_provider->get_loaded_session_lap_stats(lap_index);
 }
 
 Dictionary SimTelemetryManager::calculate_lap_time_delta(const String& target_file_path, int target_lap_index, const String& current_file_path, int current_lap_index, const PackedFloat32Array& reference_positions) {
-    if (!active_provider) {
+    if (!loaded_provider) {
         String sig = _detect_file_signature(target_file_path);
         ISimProvider* prov = _get_provider_for_signature(sig);
         if (!prov) return Dictionary();
-        active_provider.reset(prov);
+        loaded_provider.reset(prov);
     }
-    return active_provider->calculate_lap_time_delta(target_file_path, target_lap_index, current_file_path, current_lap_index, reference_positions);
+    return loaded_provider->calculate_lap_time_delta(target_file_path, target_lap_index, current_file_path, current_lap_index, reference_positions);
+}
+
+Dictionary SimTelemetryManager::calculate_lap_time_delta_from_data(const Dictionary& target_lap, const Dictionary& current_lap, double spm, const PackedFloat32Array& reference_positions) {
+    Dictionary empty;
+    empty["cumulative_delta"] = PackedFloat32Array();
+    empty["delta_rate"] = PackedFloat32Array();
+
+    auto resolve_pos = [](const Dictionary& d) -> PackedFloat32Array {
+        if (d.has("normalizedCarPosition")) return d["normalizedCarPosition"];
+        if (d.has("normalized_car_position")) return d["normalized_car_position"];
+        return PackedFloat32Array();
+    };
+    auto resolve_time = [](const Dictionary& d) -> PackedFloat32Array {
+        if (d.has("timestamp")) return d["timestamp"];
+        return PackedFloat32Array();
+    };
+
+    PackedFloat32Array t_pos = resolve_pos(target_lap);
+    PackedFloat32Array t_time = resolve_time(target_lap);
+    PackedFloat32Array c_pos = resolve_pos(current_lap);
+    PackedFloat32Array c_time = resolve_time(current_lap);
+    if (t_pos.size() < 2 || t_time.size() < 2 || c_pos.size() < 2 || c_time.size() < 2) return empty;
+
+    return calc_lap_time_delta_arrays(t_pos, t_time, c_pos, c_time, spm, reference_positions);
 }
 
 String SimTelemetryManager::get_channel_name(const String& standard_name) {
-    if (active_provider) {
-        return active_provider->get_internal_channel_name(standard_name);
+    if (loaded_provider) {
+        return loaded_provider->get_internal_channel_name(standard_name);
+    }
+    if (live_provider) {
+        return live_provider->get_internal_channel_name(standard_name);
+    }
+    return standard_name;
+}
+
+String SimTelemetryManager::get_live_channel_name(const String& standard_name) {
+    if (live_provider) {
+        return live_provider->get_internal_channel_name(standard_name);
     }
     return standard_name;
 }
 
 Array SimTelemetryManager::analyze_lap(const Dictionary& lap_data, const Dictionary& reference_lap_data) {
-    return DrivingAnalyzer::analyze_lap(this, lap_data, reference_lap_data);
+    return DrivingAnalyzer::analyze_lap(this, lap_data, reference_lap_data, false, false);
+}
+
+Array SimTelemetryManager::analyze_live_lap(const Dictionary& lap_data, const Dictionary& reference_lap_data, bool is_in_progress) {
+    return DrivingAnalyzer::analyze_lap(this, lap_data, reference_lap_data, true, is_in_progress);
 }
 
 Vector2 SimTelemetryManager::get_array_min_max(const Variant& arr) {
