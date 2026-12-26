@@ -144,6 +144,7 @@ public:
     virtual void set_live_lap_completed_callback(std::function<void(int)> callback) override;
     virtual void set_live_session_reset_callback(std::function<void(int64_t)> callback) override;
     virtual godot::String start_capture(const godot::String& output_file_path, bool save_to_disk = true) override;
+    virtual godot::String promote_to_disk(const godot::String& output_file_path) override;
     virtual godot::String stop_capture(const godot::String& output_file_path = "") override;
     virtual bool is_logging_active() const override;
 

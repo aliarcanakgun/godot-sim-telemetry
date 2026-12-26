@@ -17,6 +17,7 @@ public:
     virtual ~ISimProvider() = default;
 
     virtual godot::String start_capture(const godot::String& output_file_path, bool save_to_disk = true) = 0;
+    virtual godot::String promote_to_disk(const godot::String& output_file_path) = 0;
     virtual godot::String stop_capture(const godot::String& output_file_path = "") = 0;
     virtual bool is_logging_active() const = 0;
 

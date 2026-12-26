@@ -170,6 +170,18 @@ String ACProvider::start_capture(const String& output_file_path, bool p_save_to_
     return "";
 }
 
+String ACProvider::promote_to_disk(const String& output_file_path) {
+    if (!is_connected_flag) return "AC is not connected.";
+    if (!is_logging) return "Telemetry is not working.";
+    if (output_file_path.is_empty()) return "Output file path is empty.";
+
+    std::lock_guard<std::mutex> lock(data_mutex);
+    if (save_to_disk.load()) return "";
+    session_output_file_path = output_file_path;
+    save_to_disk.store(true);
+    return "";
+}
+
 String ACProvider::stop_capture(const String& output_file_path) {
     if (!is_connected_flag) return "AC is not connected.";
     if (!is_logging) return "Telemetry is not working.";
@@ -1750,53 +1762,63 @@ ACProvider::LapSummary ACProvider::_summarize_lap(const AC_LapDataChannels& lap,
     sum.timestamp_count = (int)lap.timestamp.size();
 
     int current_sec_idx = lap.currentSectorIndex.empty() ? 0 : lap.currentSectorIndex[0];
-    std::map<int, float> sec_vmax;
-    std::map<int, float> sec_vmin;
-    std::map<int, float> sec_speed_sum;
-    std::map<int, int> sec_snapshot_count;
-    std::map<int, int> sec_throttle_count;
-    std::map<int, int> sec_brake_count;
+    struct SecAcc {
+        bool used = false;
+        float vmax = 0.0f;
+        float vmin = 0.0f;
+        float speed_sum = 0.0f;
+        int count = 0;
+        int throttle_cnt = 0;
+        int brake_cnt = 0;
+    };
+    SecAcc fast_sec[16];
+    std::map<int, SecAcc> extra_sec;
 
-    for (size_t j = 0; j < lap.speedKmh.size(); j++) {
-        int loop_sec_idx = lap.currentSectorIndex.empty() ? 0 : lap.currentSectorIndex[j];
+    const size_t n_speed = lap.speedKmh.size();
+    const size_t n_sec = lap.currentSectorIndex.size();
+    const size_t n_gas = lap.gas.size();
+    const size_t n_brk = lap.brake.size();
+    const size_t n_lst = lap.lastSectorTime.size();
+    const size_t n_ict = lap.iCurrentTime.size();
+    const size_t n_pos = lap.normalizedCarPosition.size();
 
-        if (!lap.currentSectorIndex.empty() && lap.currentSectorIndex[j] != current_sec_idx) {
-            if (j < lap.lastSectorTime.size() && j < lap.iCurrentTime.size() &&
+    for (size_t j = 0; j < n_speed; j++) {
+        int loop_sec_idx = j < n_sec ? lap.currentSectorIndex[j] : 0;
+
+        if (j < n_sec && loop_sec_idx != current_sec_idx) {
+            if (j < n_lst && j < n_ict &&
                 lap.lastSectorTime[j] > 0 && lap.lastSectorTime[j] <= lap.iCurrentTime[j] + 2000) {
                 sum.sector_times[current_sec_idx] = lap.lastSectorTime[j];
             }
 
-            if (lap.currentSectorIndex[j] > current_sec_idx) {
-                if (!out_sec_norm.has(current_sec_idx) && j < lap.normalizedCarPosition.size()) {
+            if (loop_sec_idx > current_sec_idx) {
+                if (!out_sec_norm.has(current_sec_idx) && j < n_pos) {
                     float pos = lap.normalizedCarPosition[j];
                     out_sec_norm[current_sec_idx] = pos;
                     out_sec_m[current_sec_idx] = pos * stat.trackSPlineLength;
                 }
             }
 
-            current_sec_idx = lap.currentSectorIndex[j];
+            current_sec_idx = loop_sec_idx;
         }
 
         float speed = lap.speedKmh[j];
-        float gas = j < lap.gas.size() ? lap.gas[j] : 0.0f;
-        float brake = j < lap.brake.size() ? lap.brake[j] : 0.0f;
+        float gas = j < n_gas ? lap.gas[j] : 0.0f;
+        float brake = j < n_brk ? lap.brake[j] : 0.0f;
 
-        if (!sec_vmax.count(loop_sec_idx)) {
-            sec_vmax[loop_sec_idx] = speed;
-            sec_vmin[loop_sec_idx] = speed;
-            sec_speed_sum[loop_sec_idx] = 0.0f;
-            sec_snapshot_count[loop_sec_idx] = 0;
-            sec_throttle_count[loop_sec_idx] = 0;
-            sec_brake_count[loop_sec_idx] = 0;
+        SecAcc& acc = (loop_sec_idx >= 0 && loop_sec_idx < 16) ? fast_sec[loop_sec_idx] : extra_sec[loop_sec_idx];
+        if (!acc.used) {
+            acc.used = true;
+            acc.vmax = speed;
+            acc.vmin = speed;
+        } else {
+            if (speed > acc.vmax) acc.vmax = speed;
+            if (speed < acc.vmin) acc.vmin = speed;
         }
-
-        if (speed > sec_vmax[loop_sec_idx]) sec_vmax[loop_sec_idx] = speed;
-        if (speed < sec_vmin[loop_sec_idx]) sec_vmin[loop_sec_idx] = speed;
-        sec_speed_sum[loop_sec_idx] += speed;
-        sec_snapshot_count[loop_sec_idx]++;
-
-        if (gas > 0.05f) sec_throttle_count[loop_sec_idx]++;
-        if (brake > 0.05f) sec_brake_count[loop_sec_idx]++;
+        acc.speed_sum += speed;
+        acc.count++;
+        if (gas > 0.05f) acc.throttle_cnt++;
+        if (brake > 0.05f) acc.brake_cnt++;
 
         if (speed > sum.top_speed) {
             sum.top_speed = speed;
@@ -1804,20 +1826,18 @@ ACProvider::LapSummary ACProvider::_summarize_lap(const AC_LapDataChannels& lap,
     }
     sum.end_sec_idx = current_sec_idx;
 
-    for (const auto& pair : sec_snapshot_count) {
-        int s_idx = pair.first;
-        int cnt = pair.second;
-        if (cnt == 0) continue;
-
+    auto emit_sec = [&](int s_idx, const SecAcc& acc) {
+        if (!acc.used || acc.count == 0) return;
         Dictionary s_dict;
-        s_dict["vmax_kmh"] = sec_vmax[s_idx];
-        s_dict["vmin_kmh"] = sec_vmin[s_idx];
-        s_dict["avg_speed_kmh"] = sec_speed_sum[s_idx] / cnt;
-        s_dict["throttle_pct"] = (float)sec_throttle_count[s_idx] / cnt * 100.0f;
-        s_dict["brake_pct"] = (float)sec_brake_count[s_idx] / cnt * 100.0f;
-
+        s_dict["vmax_kmh"] = acc.vmax;
+        s_dict["vmin_kmh"] = acc.vmin;
+        s_dict["avg_speed_kmh"] = acc.speed_sum / acc.count;
+        s_dict["throttle_pct"] = (float)acc.throttle_cnt / acc.count * 100.0f;
+        s_dict["brake_pct"] = (float)acc.brake_cnt / acc.count * 100.0f;
         sum.sectors_data[s_idx] = s_dict;
-    }
+    };
+    for (int s = 0; s < 16; ++s) emit_sec(s, fast_sec[s]);
+    for (const auto& pair : extra_sec) emit_sec(pair.first, pair.second);
 
     if (!lap.normalizedCarPosition.empty()) {
         sum.has_positions = true;
@@ -1857,16 +1877,27 @@ ACProvider::LapSummary ACProvider::_summarize_lap(const AC_LapDataChannels& lap,
 
     if (!lap.iLastTime.empty()) {
         sum.has_iLastTime = true;
-        std::map<int, int> counts;
+        // iLastTime holds 1-2 distinct values per lap
+        std::vector<std::pair<int, int>> counts;
+        counts.reserve(4);
         int max_cnt = 0;
         int most_freq = 0;
         int max_lt = 0;
         for (int t : lap.iLastTime) {
             if (t > max_lt) max_lt = t;
             if (t > 0 && t < INT_MAX) {
-                counts[t]++;
-                if (counts[t] > max_cnt) {
-                    max_cnt = counts[t];
+                int c = 1;
+                bool found = false;
+                for (auto& kv : counts) {
+                    if (kv.first == t) {
+                        c = ++kv.second;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) counts.push_back({t, 1});
+                if (c > max_cnt) {
+                    max_cnt = c;
                     most_freq = t;
                 }
             }

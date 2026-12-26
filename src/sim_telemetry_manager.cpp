@@ -80,6 +80,7 @@ void SimTelemetryManager::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_sim_status"), &SimTelemetryManager::get_sim_status);
 
     ClassDB::bind_method(D_METHOD("start_logging", "output_file_path", "save_to_disk"), &SimTelemetryManager::start_logging, DEFVAL(""), DEFVAL(true));
+    ClassDB::bind_method(D_METHOD("promote_logging_to_disk", "output_file_path"), &SimTelemetryManager::promote_logging_to_disk);
     ClassDB::bind_method(D_METHOD("finish_logging", "output_file_path"), &SimTelemetryManager::finish_logging, DEFVAL(""));
     ClassDB::bind_method(D_METHOD("is_currently_logging"), &SimTelemetryManager::is_currently_logging);
 
@@ -253,6 +254,11 @@ int SimTelemetryManager::get_sim_status() {
 String SimTelemetryManager::start_logging(const String& output_file_path, bool save_to_disk) {
     if (!live_provider) return "No active provider.";
     return live_provider->start_capture(output_file_path, save_to_disk);
+}
+
+String SimTelemetryManager::promote_logging_to_disk(const String& output_file_path) {
+    if (!live_provider) return "No active provider.";
+    return live_provider->promote_to_disk(output_file_path);
 }
 
 String SimTelemetryManager::finish_logging(const String& output_file_path) {

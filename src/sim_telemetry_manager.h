@@ -48,6 +48,7 @@ public:
 
     // logging
     String start_logging(const String& output_file_path = "", bool save_to_disk = true);
+    String promote_logging_to_disk(const String& output_file_path);
     String finish_logging(const String& output_file_path = "");
     bool is_currently_logging() const;
 
